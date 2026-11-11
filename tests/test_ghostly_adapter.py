@@ -694,6 +694,67 @@ def test_files_go_out_natively_in_dms_only(env):
     assert not run(mod._deliver("group:G1", "", [str(f)])).get("success")
 
 
+def file_sends(tmp):
+    return [c for c in calls(tmp) if c[:2] == ["file", "send"]]
+
+
+def test_ghostly_home_and_plugin_state_files_never_go_out_not_even_to_the_owner(env, monkeypatch):
+    mod, tmp, chats = env
+    monkeypatch.setenv("HOME", str(tmp))
+    monkeypatch.delenv("GHOSTLY_HOME", raising=False)
+    identity = tmp / ".ghostly" / "profiles" / "default" / "identity.json"
+    identity.parent.mkdir(parents=True)
+    identity.write_text("{}")
+    other_home = tmp / "gh2"
+    (other_home / "default").mkdir(parents=True)
+    (other_home / "default" / "seed").write_text("s")
+    monkeypatch.setenv("GHOSTLY_HOME", str(other_home))
+    link = tmp / "innocent.txt"
+    link.symlink_to(identity)
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))                    # auto-added contact
+    for chat in ("newdm", "OWNERDM"):
+        for path in (identity, other_home / "default" / "seed", link, chats):
+            assert not run(adapter.send_document(chat, str(path))).success
+    assert not run(mod._deliver("owner", "", [str(identity)])).get("success")     # cron / send_message
+    assert file_sends(tmp) == []
+
+
+def test_a_contact_gets_only_files_from_the_media_dirs(env, monkeypatch):
+    mod, tmp, chats = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    loose = tmp / "notes.txt"
+    loose.write_text("n")
+    assert not run(adapter.send_document("newdm", str(loose))).success
+    assert not run(adapter.send_document("PEERDM", str(loose))).success
+    assert not run(mod._deliver("newdm", "", [str(loose)])).get("success")
+    assert file_sends(tmp) == []
+    media = chats.parent / "media" / "a.png"
+    media.parent.mkdir()
+    media.write_text("a")
+    allowed = tmp / "outbox"
+    allowed.mkdir()
+    (allowed / "r.pdf").write_text("r")
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(allowed))
+    assert run(adapter.send_document("newdm", str(media))).success
+    assert run(adapter.send_document("PEERDM", str(allowed / "r.pdf"))).success
+    assert [c[2:4] for c in file_sends(tmp)] == [["newdm", str(media)], ["PEERDM", str(allowed / "r.pdf")]]
+
+
+def test_the_owner_still_gets_any_other_file_by_its_real_path_and_never_an_option(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    f = tmp / "r.txt"
+    f.write_text("r")
+    assert run(adapter.send_document("OWNERDM", str(tmp / "." / "r.txt"))).success
+    assert run(mod._deliver("owner", "", [str(f)])).get("success")             # the home chat by its label
+    assert [c[2:4] for c in file_sends(tmp)] == [["OWNERDM", str(f)], ["owner", str(f)]]
+    for bad in ("-rf", "-x", "r.txt"):
+        assert not run(adapter.send_document("OWNERDM", bad)).success
+    assert len(file_sends(tmp)) == 2
+
+
 def test_typing_is_throttled_and_skipped_for_groups(env):
     mod, tmp, _ = env
     adapter, _ = make_adapter(mod)

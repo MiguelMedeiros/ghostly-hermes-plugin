@@ -612,10 +612,70 @@ async def _send_text(chat: str, text: str) -> Dict[str, Any]:
     return {"success": True, "platform": "ghostly", "chat_id": chat, "message_id": last_id}
 
 
-async def _send_file(chat: str, path: str, voice: bool = False) -> Dict[str, Any]:
+def _within(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _ghostly_homes() -> List[str]:
+    """The Ghostly CLI's homes (identity, seeds, stores; ``-p`` profiles live under ``<home>/profiles``)."""
+    homes = [os.environ.get("GHOSTLY_HOME", ""), _get_scoped_secret("GHOSTLY_HOME", "") or "", "~/.ghostly"]
+    return [os.path.realpath(os.path.expanduser(h.strip())) for h in homes if h and h.strip()]
+
+
+def _strict_media_roots() -> List[str]:
+    """Hermes' strict delivery roots: its caches and ``HERMES_MEDIA_ALLOW_DIRS``."""
+    try:
+        from gateway.platforms.base import _media_delivery_allowed_roots
+        return [os.path.realpath(os.path.expanduser(str(r))) for r in _media_delivery_allowed_roots()]
+    except Exception:
+        logger.warning("[ghostly] Hermes' media roots are unavailable; only the plugin's media dir is allowed")
+        return []
+
+
+def _file_refusal(chat: str, path: str, chats: Dict[str, dict], state_dir: Path) -> tuple:
+    """(refusal reason or None, real path). Never a file of the Ghostly home or of the plugin's state (its ``media/``
+    aside); a chat that is not the owner's or a delegate's DM gets only Hermes' strict roots and ``media/``."""
+    if not os.path.isabs(str(path)):
+        return "not an absolute path", None
+    real = os.path.realpath(str(path))
+    if not os.path.isfile(real):
+        return "not a file", None
+    state, media = os.path.realpath(state_dir), os.path.realpath(state_dir / "media")
+    if any(_within(real, home) for home in _ghostly_homes()) or (_within(real, state) and not _within(real, media)):
+        return "a private Ghostly or plugin file", None
+    entry = chats.get(chat) or next((c for cid, c in chats.items() if isinstance(c, dict)
+                                     and not cid.startswith(GROUP_PREFIX) and c.get("label") == chat), None) or {}
+    if not chat.startswith(GROUP_PREFIX) and (entry.get("role") == "owner" or entry.get("delegate")):
+        return None, real
+    if any(_within(real, root) for root in [media, *_strict_media_roots()]):
+        return None, real
+    return f"outside the media dirs a {entry.get('role') or 'contact'} chat may get", None
+
+
+def _default_allowlist() -> tuple:
+    """(chats, state dir) from the default allowlist, for sends without a running adapter (cron, send_message)."""
+    state_dir = _hermes_home() / "ghostly-platform"
+    try:
+        data = json.loads((state_dir / "chats.json").read_text())
+    except (OSError, ValueError):
+        data = {}
+    return (data if isinstance(data, dict) else {}), state_dir
+
+
+async def _send_file(chat: str, path: str, voice: bool = False, chats: Optional[Dict[str, dict]] = None,
+                     state_dir: Optional[Path] = None) -> Dict[str, Any]:
     if chat.startswith(GROUP_PREFIX):
         return send_error("ghostly groups accept text only")
-    args = _pargs(chat) + ["file", "send", chat, str(path)] + (["--voice"] if voice else [])
+    if chats is None or state_dir is None:
+        chats, state_dir = _default_allowlist()
+    refusal, path = _file_refusal(chat, str(path), chats, state_dir)
+    if refusal:
+        logger.warning("[ghostly] file not sent to %s: %s", chat[:12], refusal)
+        return send_error(f"ghostly: file not sent ({refusal})")
+    args = _pargs(chat) + ["file", "send", chat, path] + (["--voice"] if voice else [])
     code, payload, err = await _cli(args, timeout=FILE_SAVE_TIMEOUT_SECONDS)
     error = _cli_error(args, code, payload, err)
     return send_error(error) if error else {"success": True, "platform": "ghostly", "chat_id": chat}
@@ -1604,7 +1664,7 @@ class GhostlyAdapter(BasePlatformAdapter):
             text = await _send_text(chat_id, caption)
             if text.get("error"):
                 return SendResult(success=False, error=str(text["error"]))
-        result = await _send_file(chat_id, path, voice=voice)
+        result = await _send_file(chat_id, path, voice=voice, chats=self.chats, state_dir=self.state_dir)
         if not result.get("error"):
             self._forget_status(chat_id)
         return SendResult(success=not result.get("error"), error=result.get("error"))
