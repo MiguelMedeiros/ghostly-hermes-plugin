@@ -708,6 +708,10 @@ class GhostlyAdapter(BasePlatformAdapter):
             # No ``metadata``: since Hermes v0.22 native admission refuses any non-WhatsApp metadata key
             # (invalid_params). Nothing read ghostly_role/ghostly_label; the role travels in channel_prompt.
             reply_expected=_reply_expected(is_group, role, msg))
+        # Texts merge only with texts of the same authority (``_text_batch_key``): a member's words never ride in
+        # an owner's turn, and the owner's never lose their control to a member's.
+        authority = "owner" if sender_is_owner else "delegate" if sender_is_delegate else "member"
+        msg_event._ghostly_authority = authority  # type: ignore[attr-defined]
         if msg_type == MessageType.TEXT:
             self._enqueue_text_event(msg_event)
         else:
@@ -896,7 +900,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         return str(path)
 
     def _text_batch_key(self, event: MessageEvent) -> str:
-        return f"ghostly:{event.source.chat_id}"
+        return f"ghostly:{event.source.chat_id}:{getattr(event, '_ghostly_authority', 'member')}"
 
     # ---- outbound --------------------------------------------------------------------------------
 
