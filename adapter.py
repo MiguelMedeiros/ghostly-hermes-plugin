@@ -1162,8 +1162,8 @@ class GhostlyAdapter(BasePlatformAdapter):
     async def _tell_origin(self, routed: Dict[str, str], choice: str) -> None:
         said = {"once": "approved (once)", "session": "approved (session)", "always": "approved (always)",
                 "deny": "denied"}.get(choice, choice)
-        await _send_text(routed["origin"], f"🔐 {self.owner_name[:1].upper()}{self.owner_name[1:]} {said}: "
-                                           f"{routed['command']}")
+        command = f": {routed['command']}" if routed["command"] else "."
+        await _send_text(routed["origin"], f"🔐 {self.owner_name[:1].upper()}{self.owner_name[1:]} {said}{command}")
 
     async def _answer_routed_command(self, chat_id: str, text: str) -> bool:
         """``/approve [session|always|all]`` or ``/deny [all] [reason]`` typed in the owner's DM answers the oldest
@@ -1238,12 +1238,19 @@ class GhostlyAdapter(BasePlatformAdapter):
             self._approvals[(card_chat, message_id)] = prompt.session_key
         if not owner:
             return SendResult(success=True, message_id=message_id or None)
-        command = " ".join(str(prompt.command or "").split())
-        command = command if len(command) <= 160 else command[:157] + "…"
+        # Only a colleague (or a delegate) sees the command; a contact, auto-added strangers included, never does.
+        chat = self.chats.get(origin) or {}
+        command = ""
+        if chat.get("role") in PEER_ROLES or chat.get("delegate"):
+            command = " ".join(str(prompt.command or "").split())
+            command = command if len(command) <= 160 else command[:157] + "…"
         if message_id:
             self._routed.append({"owner": owner, "message": message_id, "session": prompt.session_key,
                                  "origin": origin, "command": command})
-        await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
+        if command:
+            await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
+        else:
+            await _send_text(origin, f"⏳ Waiting for {self.owner_name}'s approval.")
         # No message id back: the card is not in this chat, so a timeout notice is posted here, not edited in.
         return SendResult(success=True)
 

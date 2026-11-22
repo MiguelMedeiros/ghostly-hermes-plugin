@@ -1181,6 +1181,29 @@ def test_a_colleague_chats_approval_goes_to_the_owners_dm_and_the_colleague_gets
     assert resolved == [("peer-session", "session")] and captured == []
 
 
+def test_a_contacts_routed_approval_never_shows_the_command_in_the_contacts_chat(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    resolved = []
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: resolved.append(choice) or 1)
+    run(adapter._handle_event(dm("newdm", "hello")))     # a stranger's first message: added on its own as a contact
+    assert adapter.chats["newdm"]["role"] == "contact"
+    run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    assert "rm -rf x" in (tmp / "calls.log").read_text()       # the owner's card still shows it
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert resolved == ["once"]
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 2 and all("Ana" in n for n in notes)
+    assert not any("rm -rf x" in n for n in notes)
+    # The owner typing /approve says it the same way.
+    run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert resolved == ["once", "once"]
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 4 and not any("rm -rf x" in n for n in notes)
+
+
 def test_the_owner_typing_approve_in_their_dm_answers_the_routed_approval(env, monkeypatch):
     mod, tmp, _ = env
     adapter, captured = make_adapter(mod)
