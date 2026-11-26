@@ -34,6 +34,7 @@ case "$1 $2" in
   "listen "*) if [ -f "$dir/listen-error" ]; then cat "$dir/listen-error" >&2; exit 1; fi
              if [ -n "$prof" ]; then cat "$dir/events-$prof.jsonl"; else cat "$dir/events.jsonl"; fi;;
   *) if [ "$1" = "send" ] && printf '%s' "$stdin" | grep -q SECRETSEED; then echo '{"error":{"code":"secret"}}'; exit 5; fi
+     if [ "$1 $2" = "send OWNERDM" ] && [ -e "$dir/owner-send-fails" ]; then echo '{"error":{"code":"offline"}}'; exit 1; fi
      echo '{"messageId":"m1","delivery":"sent"}';;
 esac
 """
@@ -841,6 +842,27 @@ def test_tool_progress_stays_out_of_groups_and_reaches_dms(env):
     assert log.read_text().count("Reading skill") == 2
 
 
+def test_tool_progress_never_reaches_a_contacts_dm_and_reaches_a_delegates(env):
+    """The tool feed carries the commands and paths the agent works on: a contact's DM (one added on its own on a
+    stranger's first message too) gets none of it, sends and edits alike; a delegate's DM keeps it."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["DELEGDM"] = {"label": "deputy", "name": "Deputy", "role": "contact", "delegate": True}
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    assert adapter.chats["newdm"]["role"] == "contact"
+    (tmp / "calls.log").write_text("")
+    feed = "💻 Running cat /home/ana/x | ssh deploy@10.0.4.7"
+    assert run(adapter.send("newdm", feed)).success
+    assert run(adapter.edit_message("newdm", "m9", feed + "\n📖 Reading /srv/x")).success
+    assert run(adapter.send("someone-unlisted", feed)).success
+    assert calls(tmp) == []
+    assert run(adapter.send("DELEGDM", feed)).success
+    assert run(adapter.send("OWNERDM", feed)).success
+    assert (tmp / "calls.log").read_text().count("deploy@10.0.4.7") == 2
+
+
 def _walk_every_catalog(mod, content):
     """The notice check as it was before the map was cached: every catalog walked on every call."""
     from agent.i18n import _load_catalog, supported_languages
@@ -1202,6 +1224,58 @@ def test_a_contacts_routed_approval_never_shows_the_command_in_the_contacts_chat
     assert resolved == ["once", "once"]
     notes = [c[-1] for c in _sends_to(tmp, "newdm")]
     assert len(notes) == 4 and not any("rm -rf x" in n for n in notes)
+
+
+def test_a_failed_card_for_a_contacts_approval_is_a_decline_with_no_text_prompt_in_the_contacts_chat(env):
+    """The owner's card could not go out: the gateway gets a decline (no text prompt, the command does not run), and
+    the contact's chat gets nothing. The gateway's text prompt, if one still came, is kept out of that chat too."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "owner-send-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    from gateway.relay.egress import declined_send      # what the gateway's approval send outcome reads
+    assert result.success is False and declined_send(result)
+    assert _sends_to(tmp, "newdm") == [] and adapter._routed == []
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("newdm", fallback, metadata={"is_approval_prompt": True})).success
+    assert _sends_to(tmp, "newdm") == []
+    # A colleague's failed card stays a plain failure: the gateway's text prompt still reaches the colleague.
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert result.success is False and not declined_send(result)
+    (tmp / "calls.log").write_text("")
+    assert run(adapter.send("PEERDM", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" in (tmp / "calls.log").read_text()      # the text spans lines in the fake CLI's log
+
+
+def test_a_delegates_routed_approval_shows_the_command_in_both_lines(env, monkeypatch):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["DELEGDM"] = {"label": "deputy", "name": "Deputy", "role": "contact", "delegate": True}
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("DELEGDM", session_key="deputy-session")))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    notes = [c[-1] for c in _sends_to(tmp, "DELEGDM")]
+    assert len(notes) == 2 and all("rm -rf x" in n for n in notes)
+
+
+def test_a_colleague_made_a_contact_while_its_approval_waits_gets_no_command_in_the_answer(env, monkeypatch):
+    mod, tmp, chats = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert "rm -rf x" in _sends_to(tmp, "PEERDM")[-1][-1]
+    data = json.loads(chats.read_text())
+    data["PEERDM"]["role"] = "contact"
+    chats.write_text(json.dumps(data))
+    os.utime(chats, (1, 2_000_000_000))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    answer = _sends_to(tmp, "PEERDM")[-1][-1]
+    assert "approved" in answer and "rm -rf x" not in answer
 
 
 def test_the_owner_typing_approve_in_their_dm_answers_the_routed_approval(env, monkeypatch):

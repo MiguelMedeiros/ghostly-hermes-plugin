@@ -368,12 +368,20 @@ def _is_tool_progress(content: str) -> bool:
     return saw_tool_line and not in_fence
 
 
+def _may_see_commands(chat: Dict[str, Any]) -> bool:
+    """Whether a chat may see the agent's commands and tool previews (the tool feed, an approval's command): the
+    owner's DM, a colleague agent's or a delegate's. A contact (chats added on their own too), a group or a chat with
+    no entry never does."""
+    role = chat.get("role", "contact")
+    return role != "group" and (role in ("owner", *PEER_ROLES) or bool(chat.get("delegate")))
+
+
 def _outbound_for_notice(chat: Dict[str, Any], content: str) -> Optional[str]:
     """Never post a gateway notice (silence warning, internal/tool error) into a Ghostly chat: groups, peers and
     contacts get nothing; the owner's DM gets a short line instead. Returns the text to send ("" = drop), or None when
     ``content`` is a normal reply."""
-    if chat.get("role") == "group" and _is_tool_progress(content):
-        return ""  # a group gets the short status lines only, never the tool feed
+    if not _may_see_commands(chat) and _is_tool_progress(content):
+        return ""  # groups and contacts get the short status lines only, never the tool feed
     kind = _gateway_notice_kind(content)
     if kind is None:
         return None
@@ -1162,7 +1170,9 @@ class GhostlyAdapter(BasePlatformAdapter):
     async def _tell_origin(self, routed: Dict[str, str], choice: str) -> None:
         said = {"once": "approved (once)", "session": "approved (session)", "always": "approved (always)",
                 "deny": "denied"}.get(choice, choice)
-        command = f": {routed['command']}" if routed["command"] else "."
+        self._load_chats()  # the chat's role may have changed while the approval waited
+        shown = routed["command"] and _may_see_commands(self.chats.get(routed["origin"]) or {})
+        command = f": {routed['command']}" if shown else "."
         await _send_text(routed["origin"], f"🔐 {self.owner_name[:1].upper()}{self.owner_name[1:]} {said}{command}")
 
     async def _answer_routed_command(self, chat_id: str, text: str) -> bool:
@@ -1231,17 +1241,22 @@ class GhostlyAdapter(BasePlatformAdapter):
             text = f"🔐 Approval request from the chat with {who}:\n\n{text}"
         code, payload, err = await _cli(args, stdin=text)
         error = _cli_error(args, code, payload, err)
+        # Only a colleague (or a delegate) sees the command; a contact, auto-added strangers included, never does.
+        shown = _may_see_commands(self.chats.get(origin) or {})
         if error:
+            if owner and not shown:
+                # A plain failure makes the gateway post its text prompt, command included, in the asking chat; a
+                # decline sends nothing more there and the command does not run.
+                return SendResult(success=False, error=error,
+                                  raw_response={"success": False, "code": "egress_declined", "error": error})
             return SendResult(success=False, error=error)
         message_id = str(payload.get("messageId") or payload.get("id") or "")
         if message_id:
             self._approvals[(card_chat, message_id)] = prompt.session_key
         if not owner:
             return SendResult(success=True, message_id=message_id or None)
-        # Only a colleague (or a delegate) sees the command; a contact, auto-added strangers included, never does.
-        chat = self.chats.get(origin) or {}
         command = ""
-        if chat.get("role") in PEER_ROLES or chat.get("delegate"):
+        if shown:
             command = " ".join(str(prompt.command or "").split())
             command = command if len(command) <= 160 else command[:157] + "…"
         if message_id:
@@ -1333,6 +1348,12 @@ class GhostlyAdapter(BasePlatformAdapter):
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         chat = self.chats.get(chat_id) or {"role": "group" if chat_id.startswith(GROUP_PREFIX) else "contact"}
+        if ((metadata or {}).get("is_approval_prompt") and not chat_id.startswith(GROUP_PREFIX)
+                and not _may_see_commands(chat)):
+            # The gateway's text prompt, when a card could not go out, carries the command. (A group's approval is
+            # still asked in the group, card or text.)
+            logger.info("[ghostly] approval text kept out of %s", chat_id)
+            return SendResult(success=True)
         replacement = _outbound_for_notice(chat, content)
         if replacement is not None:
             # The policy working, not a fault: INFO keeps errors.log for failures, and one line of the notice is enough.

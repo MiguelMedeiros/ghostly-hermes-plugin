@@ -10,6 +10,8 @@ Ghostly profile and talks to you there: every allowlisted chat and group is a no
 - Roles per chat: you (the owner), delegates, other agents (loop guard, no control), contacts, and
   groups that only wake Hermes on a mention.
 - Gateway notices (errors, "still waiting" lines) never reach a group or another agent.
+- The tool-progress feed and an approval's command go only to you, delegates and other agents, never to a
+  contact or a group.
 - Cron jobs and `send_message` can deliver to a Ghostly chat (`deliver=ghostly`).
 
 It drives the local `ghostly` CLI: no Ghostly server is involved, and the plugin needs no API key.
