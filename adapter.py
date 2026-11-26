@@ -352,7 +352,13 @@ def _is_tool_progress(content: str) -> bool:
     emoji, verbs, names = _tool_progress_words()
     in_fence = False
     saw_tool_line = False
+    args_next = False
     for line in lines:
+        if args_next and line.startswith("{"):
+            # display.tool_progress: verbose puts the call's arguments, as one JSON line, under "tool([keys])".
+            args_next = False
+            continue
+        args_next = False
         if line.startswith("```"):
             if not saw_tool_line:
                 return False
@@ -365,6 +371,7 @@ def _is_tool_progress(content: str) -> bool:
         if head not in emoji or not rest or not _is_tool_line(rest, verbs, names):
             return False
         saw_tool_line = True
+        args_next = bool(re.fullmatch(r"[a-z][a-z0-9_]*\(\[.*\]\)", rest))
     return saw_tool_line and not in_fence
 
 
@@ -1229,6 +1236,15 @@ class GhostlyAdapter(BasePlatformAdapter):
         origin = prompt.chat_id
         owner = self._routes_to_owner(origin)
         card_chat = owner or origin
+        if not owner and not origin.startswith(GROUP_PREFIX) and not _may_see_commands(self.chats.get(origin) or {}):
+            # No owner's DM takes the card: asked here, the chat would see the command and could not answer it. A
+            # decline, so no text prompt follows and the command does not run.
+            logger.warning("[ghostly] approval asked in %s declined: no owner's chat to ask in", origin[:12])
+            await _send_text(origin, f"⏳ This needs {self.owner_name}'s approval, which could not be asked: "
+                                     f"it did not run.")
+            error = "no owner's chat to ask in"
+            return SendResult(success=False, error=error,
+                              raw_response={"success": False, "code": "egress_declined", "error": error})
         args = _send_args(card_chat)
         for label, choice, style in prompt.actions:
             args += ["--button", f"{choice}:{label}"]

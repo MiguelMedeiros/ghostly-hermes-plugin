@@ -855,6 +855,8 @@ def test_tool_progress_never_reaches_a_contacts_dm_and_reaches_a_delegates(env):
     (tmp / "calls.log").write_text("")
     feed = "💻 Running cat /home/ana/x | ssh deploy@10.0.4.7"
     assert run(adapter.send("newdm", feed)).success
+    verbose = '💻 terminal([\'command\'])\n{"command": "cat /home/ana/x | ssh deploy@10.0.4.7"}'
+    assert run(adapter.send("newdm", verbose)).success
     assert run(adapter.edit_message("newdm", "m9", feed + "\n📖 Reading /srv/x")).success
     assert run(adapter.send("someone-unlisted", feed)).success
     assert calls(tmp) == []
@@ -1420,8 +1422,12 @@ def test_one_line_group_replies_that_start_with_an_emoji_are_not_taken_for_tool_
         assert run(adapter.send("group:G1", reply)).success
     assert sum(c[:2] == ["group", "send"] for c in calls(tmp)) == 5
     for feed in ("📝 skill_manage...", '⚙️ process_manage: "list"', '🌐 browser_exec: "open the page"',
-                 "👁️ Looking at the image", "🐍 Running code", "🔍 Searching the web for relay status"):
+                 "👁️ Looking at the image", "🐍 Running code", "🔍 Searching the web for relay status",
+                 '💻 terminal([\'command\'])\n{"command": "cat /home/ana/x | ssh deploy@10.0.4.7"}'):
         assert mod._is_tool_progress(feed), feed
+    # A JSON line is the arguments only right under a verbose "tool([keys])" line, never on its own.
+    assert not mod._is_tool_progress('{"command": "x"}')
+    assert not mod._is_tool_progress('💻 Running\n{"a reply": "that follows a plain line"}')
 
 
 def test_a_hermes_without_the_catalog_cache_still_keeps_notices_out(env, monkeypatch):
@@ -1443,3 +1449,39 @@ def test_a_hermes_without_the_catalog_cache_still_keeps_notices_out(env, monkeyp
     assert mod._gateway_notice_kind(t("gateway.errors.unexpected_silence", lang="de")) == "silence"
     assert run(adapter.send("group:G1", t("gateway.errors.unexpected_silence", lang="de"))).success
     assert not [c for c in calls(tmp) if "G1" in c]
+
+
+@pytest.mark.parametrize("owner_entry", ["none", "named profile"])
+def test_with_no_owners_dm_to_ask_in_a_contacts_approval_is_declined_with_no_command_in_its_chat(env, owner_entry):
+    """No owner's DM in the default profile (none yet, or it lives in a named profile): the card is not asked in the
+    contact's own chat, where nobody may answer it. A decline (the command does not run) and one line with no
+    command."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    if owner_entry == "none":
+        del data["OWNERDM"]
+    else:
+        data["OWNERDM"]["profile"] = "work"
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    assert adapter._owner_dm() is None
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert "rm -rf x" not in (tmp / "calls.log").read_text() and "--button" not in (tmp / "calls.log").read_text()
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 1 and "did not run" in notes[0]
+    assert adapter._approvals == {} and adapter._routed == []
+    # A colleague with no owner's DM keeps its card in its own chat, command included, as before.
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert result.success and "rm -rf x" in (tmp / "calls.log").read_text() and _sends_to(tmp, "PEERDM")
+
+
+def test_with_the_owners_dm_a_contacts_approval_is_still_routed_there(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    assert result.success and len(_sends_to(tmp, "OWNERDM")) == 1 and adapter._routed
