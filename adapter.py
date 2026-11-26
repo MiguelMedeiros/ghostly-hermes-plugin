@@ -326,6 +326,11 @@ def _tool_progress_words() -> tuple:
     return frozenset(emoji), tuple(sorted(verbs, key=len, reverse=True)), frozenset(names)
 
 
+# Every character str.splitlines() breaks on, written out instead: a tool preview stays on its one line of the feed.
+_PREVIEW_LINE_BREAKS = str.maketrans({c: c.encode("unicode_escape").decode("ascii")
+                                      for c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"})
+
+
 # A tool's name: snake_case, or an MCP tool's "mcp__<server>__<tool>", which keeps the server's and tool's case.
 _TOOL_NAME = r"(?:mcp__[A-Za-z0-9_]+|[a-z][a-z0-9_]*)"
 _TOOL_NAME_LINE = re.compile(_TOOL_NAME + r'(?:: "|\.\.\.|\u2026|\(|$)')
@@ -1364,6 +1369,12 @@ class GhostlyAdapter(BasePlatformAdapter):
         return f"ghostly:{event.source.chat_id}"
 
     # ---- outbound --------------------------------------------------------------------------------
+
+    def format_tool_preview(self, preview) -> str:
+        """Every compact tool preview of the feed (a path, a target, an id, a query) passes here: a line break in it
+        is written out (``\\n``, ``\\u2028``), so no argument can start a line of its own, which would read as a
+        reply and take the whole bubble into a chat that does not get the feed."""
+        return str(super().format_tool_preview(preview)).translate(_PREVIEW_LINE_BREAKS)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:

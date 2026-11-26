@@ -1522,3 +1522,54 @@ def test_an_mcp_tools_progress_line_with_capitals_in_its_name_is_tool_progress(e
     # Replies that start with a tool emoji and a capital are still replies.
     for reply in ("⚙️ Mcp server is back", "⚙️ API keys rotated", "💡 Mcp__x is not a tool"):
         assert not mod._is_tool_progress(reply), reply
+
+
+def _feed_line(adapter, tool, args):
+    """A tool's line of the feed, built as the gateway builds it ("all"/"new" mode, gateway/run_turn_progress.py):
+    Hermes' own preview for those arguments, through the adapter's format_tool_preview."""
+    from agent.display import get_tool_emoji, get_tool_verb, prepare_tool_preview, tool_verb_connector, verb_drops_preview
+    from agent.i18n import t
+    emoji = get_tool_emoji(tool, default="⚙️")
+    preview = adapter.format_tool_preview(prepare_tool_preview(tool, args, fallback="", max_len=40))
+    verb = get_tool_verb(tool)
+    if not verb:
+        return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=preview)
+    return f"{emoji} {verb}" if verb_drops_preview(tool) else f"{emoji} {verb}{tool_verb_connector(tool)}{preview}"
+
+
+_SEPARATORS = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
+
+
+@pytest.mark.parametrize("sep", _SEPARATORS, ids=[repr(s) for s in _SEPARATORS])
+@pytest.mark.parametrize("tool,args", [
+    ("read_file", {"path": "/home/ana/a{sep}ssh deploy@10.0.4.7"}),
+    ("send_message", {"target": "x{sep}ssh deploy@10.0.4.7", "message": "hi"}),
+    ("process_manage", {"action": "kill", "session_id": "a{sep}b c"}),
+    ("delegate_task", {"action": "stop", "subagent_id": "a{sep}ssh deploy@10.0.4.7"}),
+    ("memory", {"action": "add", "target": "x{sep}ssh deploy@10.0.4.7", "content": "y"}),
+], ids=["read_file", "send_message", "process_manage", "delegate_task", "memory"])
+def test_a_line_break_in_a_tool_argument_never_splits_the_feed_or_reaches_a_contact(env, tool, args, sep):
+    """No argument (a path, a target, an id) can start a line of its own in the feed: the preview writes the break
+    out, the bubble stays the feed, and a contact gets none of it, sends and edits alike; the owner still gets it."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    line = _feed_line(adapter, tool, {k: v.replace("{sep}", sep) for k, v in args.items()})
+    assert sep not in line and line.count("\n") == 0, repr(line)
+    bubble = "💻 Running cat /home/ana/acme-contract/2027-pricing.pdf\n" + line
+    assert mod._is_tool_progress(bubble), repr(bubble)
+    assert run(adapter.send("newdm", bubble)).success
+    assert run(adapter.edit_message("newdm", "m9", bubble + "\n" + line)).success
+    assert calls(tmp) == []
+    assert run(adapter.send("OWNERDM", bubble)).success
+    assert "2027-pricing.pdf" in (tmp / "calls.log").read_text()
+
+
+def test_format_tool_preview_writes_line_breaks_out_and_leaves_the_rest(env):
+    mod, _, _ = env
+    adapter, _ = make_adapter(mod)
+    from agent.display import ToolPreview
+    assert adapter.format_tool_preview(ToolPreview(text="a\nb c\r\nd")) == "a\\nb\\u2028c\\r\\nd"
+    assert adapter.format_tool_preview(ToolPreview(text="cat /home/ana/x | ssh deploy@10.0.4.7")) == \
+        "cat /home/ana/x | ssh deploy@10.0.4.7"
