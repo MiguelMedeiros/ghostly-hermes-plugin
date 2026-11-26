@@ -1485,3 +1485,40 @@ def test_with_the_owners_dm_a_contacts_approval_is_still_routed_there(env):
     run(adapter._handle_event(dm("newdm", "hello")))
     result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
     assert result.success and len(_sends_to(tmp, "OWNERDM")) == 1 and adapter._routed
+
+
+@pytest.mark.parametrize("sep", [" ", " ", "\u0085", "\v", "\f", "\x1c", "\x1d", "\x1e"])
+def test_a_line_break_other_than_newline_inside_a_tool_line_keeps_it_tool_progress(env, sep):
+    """The gateway joins the feed with "\\n" only: any other line break inside a command, its arguments or a file name
+    stays part of that line, so the bubble is still the feed and a contact still gets none of it."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    feeds = ('💻 terminal([\'command\'])\n{"command": "cat /home/ana/x' + sep + 'ssh deploy@10.0.4.7"}',
+             "📖 Reading /home/ana/notes" + sep + "ssh deploy@10.0.4.7.md",
+             "💻 Running\r\n```\ncat /home/ana/x" + sep + "ssh deploy@10.0.4.7\n```")
+    for feed in feeds:
+        assert mod._is_tool_progress(feed), repr(feed)
+        assert run(adapter.send("newdm", feed)).success
+        assert run(adapter.edit_message("newdm", "m9", feed)).success
+    assert calls(tmp) == []
+    # A reply that merely has such a character in it is still a reply.
+    assert not mod._is_tool_progress("💻 Running" + sep + "it now, done in a minute.\nAll good on my side.")
+
+
+def test_an_mcp_tools_progress_line_with_capitals_in_its_name_is_tool_progress(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    feeds = ('⚙️ mcp__notion__API_post_search: "acme contract pricing"', "⚙️ mcp__atlassian__getJiraIssue...",
+             '⚙️ mcp__atlassian__getJiraIssue([\'issueKey\'])\n{"issueKey": "ACME-12"}',
+             "⚙️ mcp__Server__Tool")
+    for feed in feeds:
+        assert mod._is_tool_progress(feed), feed
+        assert run(adapter.send("newdm", feed)).success
+    assert calls(tmp) == []
+    # Replies that start with a tool emoji and a capital are still replies.
+    for reply in ("⚙️ Mcp server is back", "⚙️ API keys rotated", "💡 Mcp__x is not a tool"):
+        assert not mod._is_tool_progress(reply), reply

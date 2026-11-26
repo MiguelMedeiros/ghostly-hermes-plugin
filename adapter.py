@@ -326,7 +326,9 @@ def _tool_progress_words() -> tuple:
     return frozenset(emoji), tuple(sorted(verbs, key=len, reverse=True)), frozenset(names)
 
 
-_TOOL_NAME_LINE = re.compile(r'[a-z][a-z0-9_]*(?:: "|\.\.\.|\u2026|\(|$)')
+# A tool's name: snake_case, or an MCP tool's "mcp__<server>__<tool>", which keeps the server's and tool's case.
+_TOOL_NAME = r"(?:mcp__[A-Za-z0-9_]+|[a-z][a-z0-9_]*)"
+_TOOL_NAME_LINE = re.compile(_TOOL_NAME + r'(?:: "|\.\.\.|\u2026|\(|$)')
 
 
 def _is_tool_line(rest: str, verbs: tuple, names: frozenset) -> bool:
@@ -336,7 +338,7 @@ def _is_tool_line(rest: str, verbs: tuple, names: frozenset) -> bool:
     if any(rest == verb or rest.startswith(verb + " ") or rest.startswith(verb + "\"") for verb in verbs):
         return True
     if _TOOL_NAME_LINE.match(rest):
-        name = re.match(r"[a-z0-9_]*", rest).group(0)
+        name = re.match(r"mcp__[A-Za-z0-9_]*|[a-z0-9_]*", rest).group(0)
         # A registered tool, or a snake_case name the registry did not list (a plugin's or an MCP server's tool).
         return name in names or "_" in name or rest != name
     return False
@@ -346,7 +348,9 @@ def _is_tool_progress(content: str) -> bool:
     """The gateway's tool-progress bubble (display.tool_progress): every line is "<tool emoji> <verb or tool>…", or a
     fenced command block under such a line. Config can only turn it off per platform, so groups drop it here. A line
     whose words are not a progress verb or a tool name is a reply, so the message goes out."""
-    lines = [line.strip() for line in (content or "").splitlines() if line.strip()]
+    # The gateway joins the feed's lines with "\n" only; splitlines() would also break on U+2028, U+0085, \v, ...
+    # inside a line, and the piece after it would read as a reply.
+    lines = [line.strip() for line in (content or "").split("\n") if line.strip()]
     if not lines:
         return False
     emoji, verbs, names = _tool_progress_words()
@@ -371,7 +375,7 @@ def _is_tool_progress(content: str) -> bool:
         if head not in emoji or not rest or not _is_tool_line(rest, verbs, names):
             return False
         saw_tool_line = True
-        args_next = bool(re.fullmatch(r"[a-z][a-z0-9_]*\(\[.*\]\)", rest))
+        args_next = bool(re.fullmatch(_TOOL_NAME + r"\(\[.*\]\)", rest))
     return saw_tool_line and not in_fence
 
 
