@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 3500
 SEND_TIMEOUT_SECONDS = 90
+GROUP_SHOW_TIMEOUT_SECONDS = 15
 FILE_SAVE_TIMEOUT_SECONDS = 180
 MEDIA_MAX_AGE_DAYS = 7.0
 MEDIA_PRUNE_INTERVAL_SECONDS = 6 * 3600
@@ -1167,21 +1168,32 @@ class GhostlyAdapter(BasePlatformAdapter):
                 return cid
         return owners[0] if owners else None
 
-    def _group_has_owner(self, chat: dict) -> bool:
-        """One of the group's members is the owner: marked so, or one of the listed keys."""
-        return any(self._is_owner_member(chat, member) for member in (chat.get("members") or {}))
+    async def _group_has_owner(self, chat_id: str) -> bool:
+        """The owner is a member of the group right now: ``group show`` (in the group's profile) lists a key marked
+        owner in chats.json or listed in owner_keys.txt, other than mine. Not the members saved at discovery: an admin
+        may have removed the owner since. A failed lookup counts as no owner."""
+        args = _pargs(chat_id) + ["group", "show", chat_id[len(GROUP_PREFIX):]]
+        try:
+            code, info, err = await _cli(args, timeout=GROUP_SHOW_TIMEOUT_SECONDS)
+        except Exception as exc:  # the CLI could not even start: fail closed
+            code, info, err = 1, {"error": repr(exc)}, ""
+        if code != 0 or not info.get("id"):
+            logger.warning("[ghostly] members of %s not looked up (%s): counted as no owner", chat_id,
+                           _cli_error(args, code, info, err) or "no group id")
+            return False
+        owners = self._owner_keys()
+        return any(isinstance(m, dict) and m.get("key") in owners and not m.get("me") for m in info.get("members") or [])
 
-    def _asked_in_place(self, chat_id: str) -> bool:
-        """An approval asked in ``chat_id`` is shown there: the owner's DM, or a group the owner is a member of."""
-        chat = self.chats.get(chat_id) or {}
+    async def _asked_in_place(self, chat_id: str) -> bool:
+        """An approval asked in ``chat_id`` is shown there: the owner's DM, or a group the owner is a member of now."""
         if chat_id.startswith(GROUP_PREFIX):
-            return self._group_has_owner(chat)
-        return chat.get("role") == "owner"
+            return await self._group_has_owner(chat_id)
+        return (self.chats.get(chat_id) or {}).get("role") == "owner"
 
-    def _routes_to_owner(self, chat_id: str) -> Optional[str]:
+    def _routes_to_owner(self, chat_id: str, in_place: bool) -> Optional[str]:
         """Where an approval asked in ``chat_id`` is shown: the owner's DM for any non-owner DM and for a group with no
         owner among its members, else nowhere else."""
-        if self._asked_in_place(chat_id):
+        if in_place:
             return None
         owner = self._owner_dm()
         return owner if owner and owner != chat_id else None
@@ -1252,8 +1264,9 @@ class GhostlyAdapter(BasePlatformAdapter):
         owner's DM, where only the owner answers, and the asking chat gets one line saying so."""
         self._load_chats()
         origin = prompt.chat_id
-        owner = self._routes_to_owner(origin)
-        if not owner and origin.startswith(GROUP_PREFIX) and not self._asked_in_place(origin):
+        in_place = await self._asked_in_place(origin)      # one live lookup of a group's members per approval
+        owner = self._routes_to_owner(origin, in_place)
+        if not owner and origin.startswith(GROUP_PREFIX) and not in_place:
             # Nobody in that group may answer it and there is no owner's DM to ask in: a decline, so no text prompt
             # follows in the group and the command does not run.
             logger.warning("[ghostly] approval asked in %s declined: no owner in the group and no owner's chat", origin)
@@ -1397,9 +1410,10 @@ class GhostlyAdapter(BasePlatformAdapter):
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         chat = self.chats.get(chat_id) or {"role": "group" if chat_id.startswith(GROUP_PREFIX) else "contact"}
         if ((metadata or {}).get("is_approval_prompt") and not _may_see_commands(chat)
-                and not (chat_id.startswith(GROUP_PREFIX) and self._asked_in_place(chat_id))):
+                and not (chat_id.startswith(GROUP_PREFIX) and await self._asked_in_place(chat_id))):
             # The gateway's text prompt, when a card could not go out, carries the command. (A group the owner is a
-            # member of still has its approvals asked there, card or text.)
+            # member of still has its approvals asked there, card or text; its members are looked up again here, as
+            # this only follows a card that failed.)
             logger.info("[ghostly] approval text kept out of %s", chat_id)
             return SendResult(success=True)
         replacement = _outbound_for_notice(chat, content)

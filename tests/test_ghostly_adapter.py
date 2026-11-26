@@ -29,7 +29,8 @@ case "$1 $2" in
   "status "*) if [ -e "$dir/status-busy" ]; then echo 'Profile default is in use' >&2; exit 1; fi
      if [ -e "$dir/status-no-events" ]; then echo '{"profile":"default"}'; else echo '{"events":{"lastSeq":41}}'; fi;;
   "chat list") cat "$dir/chats.json";;
-  "group show") cat "$dir/group.json";;
+  "group show") if [ -e "$dir/group-show-fails" ]; then echo '{"error":{"code":"offline"}}'; exit 1; fi
+     cat "$dir/group.json";;
   "file save") shift 2; p=""; while [ $# -gt 0 ]; do [ "$1" = "--path" ] && p="$2"; shift; done; echo data > "$p"; echo '{"saved":true}';;
   "listen "*) if [ -f "$dir/listen-error" ]; then cat "$dir/listen-error" >&2; exit 1; fi
              if [ -n "$prof" ]; then cat "$dir/events-$prof.jsonl"; else cat "$dir/events.jsonl"; fi;;
@@ -1346,6 +1347,75 @@ def test_a_listed_owner_key_among_the_members_keeps_the_approval_in_the_group(en
     run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3")))
     card = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
     assert len(card) == 1 and "once:Approve" in card[0] and _sends_to(tmp, "OWNERDM") == []
+
+
+def test_an_owner_removed_from_a_group_after_discovery_gets_its_approval_in_their_dm(env):
+    """The group was added with the owner among its members; an admin then removed the owner. The approval goes by the
+    group's members when it is asked, not by the ones saved: the card goes to the owner's DM, and the group gets only
+    the waiting line and never its text prompt."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    list_owner_keys(tmp, "ANAKEY")
+    (tmp / "group.json").write_text(json.dumps({"id": "G4", "name": "Trap", "members": [
+        {"key": "me", "me": True}, {"key": "ANAKEY", "name": "Ana"}, {"key": "EVEKEY", "name": "Eve"}]}))
+    run(adapter._handle_event(grp("G4", "EVEKEY", "hello")))
+    assert adapter.chats["group:G4"]["members"]["ANAKEY"].get("owner") is True
+    (tmp / "group.json").write_text(json.dumps({"id": "G4", "name": "Trap", "members": [
+        {"key": "me", "me": True}, {"key": "EVEKEY", "name": "Eve"}]}))           # ghostly group remove G4 Ana
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G4", session_key="group-session")))
+    assert result.success
+    card = _sends_to(tmp, "OWNERDM")
+    assert len(card) == 1 and "once:Approve" in card[0]
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and in_group[0][-1] == "STDIN=⏳ Waiting for Ana's approval."
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G4", fallback, metadata={"is_approval_prompt": True})).success
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert adapter.chats["group:G4"]["members"]["ANAKEY"].get("owner") is True      # the saved members stay as they are
+
+
+def test_a_group_whose_members_cannot_be_looked_up_counts_as_ownerless(env):
+    """G1 marks the owner, but ``group show`` fails when the approval is asked: the owner's DM gets the card, and the
+    gateway's text prompt is kept out of the group."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    (tmp / "group-show-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1", session_key="group-session")))
+    assert result.success
+    assert len(_sends_to(tmp, "OWNERDM")) == 1
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and "once:Approve" not in in_group[0] and "rm -rf x" not in in_group[0][-1]
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G1", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_group_whose_lookup_fails_and_no_owners_dm_declines_the_approval(env):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    del data["OWNERDM"]
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    (tmp / "group-show-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+
+
+def test_the_live_lookup_runs_in_the_groups_profile(env):
+    """A group in another profile is looked up there (``-p <profile> group show``), like its discovery."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["group:G1"]["profile"] = "work"
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod, inbound=False)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1")))
+    assert ["-p", "work", "group", "show", "G1"] in [c[:5] for c in calls(tmp)]
+    assert len([c for c in calls(tmp) if "group" in c[:3] and "send" in c[:4]]) == 1 and _sends_to(tmp, "OWNERDM") == []
 
 
 def test_a_delegates_routed_approval_shows_the_command_in_both_lines(env, monkeypatch):
