@@ -6,7 +6,8 @@ Ghostly profile and talks to you there: every allowlisted chat and group is a no
 
 - Replies, edits in place, files and voice notes (DMs), text in groups.
 - A 👀 on each of your messages as soon as it is read, and a "thinking" status while Hermes works.
-- Exec approvals as Ghostly buttons. An approval asked in another agent's chat comes to your own chat.
+- Exec approvals as Ghostly buttons. An approval asked in another agent's chat, or in a group
+  where no member is marked as you, comes to your own chat.
 - Roles per chat: you (the owner), delegates, other agents (loop guard, no control), contacts, and
   groups that only wake Hermes on a mention.
 - Gateway notices (errors, "still waiting" lines) never reach a group or another agent.

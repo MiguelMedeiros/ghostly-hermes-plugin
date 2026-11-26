@@ -1250,6 +1250,104 @@ def test_a_failed_card_for_a_contacts_approval_is_a_decline_with_no_text_prompt_
     assert "rm -rf x" in (tmp / "calls.log").read_text()      # the text spans lines in the fake CLI's log
 
 
+def _join_ownerless_group(adapter, tmp):
+    """A group the owner is not in writes first: it is added on its own, with no member marked as the owner."""
+    (tmp / "group.json").write_text(json.dumps({"id": "G3", "name": "Strangers", "members": [
+        {"key": "me", "me": True}, {"key": "BOTKEY", "name": "Bot"}, {"key": "EVEKEY", "name": "Eve"}]}))
+    run(adapter._handle_event(grp("G3", "EVEKEY", "hello")))
+    assert adapter.chats["group:G3"]["role"] == "group"
+
+
+def test_an_ownerless_groups_approval_goes_to_the_owners_dm_and_the_group_never_sees_the_command(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    resolved = []
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: resolved.append(choice) or 1)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    assert result.success
+    card = _sends_to(tmp, "OWNERDM")
+    assert len(card) == 1 and "once:Approve" in card[0]
+    log = (tmp / "calls.log").read_text()
+    assert "from the group Strangers" in log and "rm -rf x" in log      # the owner's card shows it
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and in_group[0][-1] == "STDIN=⏳ Waiting for Ana's approval."
+    # A member's tap in the group resolves nothing; the owner's tap in their DM does, and the group's answer line
+    # names no command.
+    run(adapter._handle_event({"type": "button.pressed", "group": "G3", "messageId": "m1", "button": "once", "by": "EVEKEY"}))
+    assert resolved == []
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert resolved == ["once"]
+    # The owner typing /approve in their DM answers it the same way.
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert resolved == ["once", "once"]
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 4 and all("Ana" in c[-1] for c in in_group)
+    assert not any("rm -rf x" in c[-1] for c in in_group)
+    # The gateway's text prompt is kept out of that group.
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G3", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_failed_card_for_an_ownerless_groups_approval_is_a_decline(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "owner-send-fails").write_text("")
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]] and adapter._routed == []
+
+
+def test_an_ownerless_group_with_no_owners_dm_to_ask_in_declines_the_approval(env):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    del data["OWNERDM"]
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_group_with_a_marked_owner_keeps_its_approval_card_in_the_group(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1")))
+    assert result.success and result.message_id == "m1"
+    card = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(card) == 1 and card[0][2] == "G1" and "once:Approve" in card[0]
+    assert _sends_to(tmp, "OWNERDM") == []
+    # Its text prompt still reaches the group.
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G1", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" in (tmp / "calls.log").read_text()
+
+
+def test_a_listed_owner_key_among_the_members_keeps_the_approval_in_the_group(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    list_owner_keys(tmp, "EVEKEY")
+    (tmp / "calls.log").write_text("")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3")))
+    card = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(card) == 1 and "once:Approve" in card[0] and _sends_to(tmp, "OWNERDM") == []
+
+
 def test_a_delegates_routed_approval_shows_the_command_in_both_lines(env, monkeypatch):
     mod, tmp, chats = env
     data = json.loads(chats.read_text())

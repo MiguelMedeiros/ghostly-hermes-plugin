@@ -675,8 +675,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         self._seen_skipped = 0
         # (chat id, question message id) -> session key of an exec approval waiting on its buttons.
         self._approvals: Dict[tuple, str] = {}
-        # Approvals asked in a colleague's DM and shown in the owner's instead (oldest first):
-        # {"owner": chat, "message": card id, "session": key, "origin": colleague chat, "command": short text}.
+        # Approvals asked in a colleague's DM (or an ownerless group) and shown in the owner's instead (oldest first):
+        # {"owner": chat, "message": card id, "session": key, "origin": asking chat, "command": short text}.
         self._routed: List[Dict[str, str]] = []
         # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it.
         self._status_ids: Dict[tuple, str] = {}
@@ -1154,7 +1154,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         if _cli_error(args, code, payload, err):
             logger.warning("[ghostly] approval buttons not closed: %s", _cli_error(args, code, payload, err))
 
-    # ---- approvals asked in a colleague's chat go to the owner's DM --------------------------------
+    # ---- approvals asked in a colleague's chat or an ownerless group go to the owner's DM ----------
 
     def _owner_dm(self) -> Optional[str]:
         """The owner's DM in the default profile: the home channel's entry when it is an owner chat, else the first."""
@@ -1167,12 +1167,21 @@ class GhostlyAdapter(BasePlatformAdapter):
                 return cid
         return owners[0] if owners else None
 
-    def _routes_to_owner(self, chat_id: str) -> Optional[str]:
-        """Where an approval asked in ``chat_id`` is shown: the owner's DM for any non-owner DM, else nowhere else."""
-        if chat_id.startswith(GROUP_PREFIX):
-            return None
+    def _group_has_owner(self, chat: dict) -> bool:
+        """One of the group's members is the owner: marked so, or one of the listed keys."""
+        return any(self._is_owner_member(chat, member) for member in (chat.get("members") or {}))
+
+    def _asked_in_place(self, chat_id: str) -> bool:
+        """An approval asked in ``chat_id`` is shown there: the owner's DM, or a group the owner is a member of."""
         chat = self.chats.get(chat_id) or {}
-        if chat.get("role") == "owner":
+        if chat_id.startswith(GROUP_PREFIX):
+            return self._group_has_owner(chat)
+        return chat.get("role") == "owner"
+
+    def _routes_to_owner(self, chat_id: str) -> Optional[str]:
+        """Where an approval asked in ``chat_id`` is shown: the owner's DM for any non-owner DM and for a group with no
+        owner among its members, else nowhere else."""
+        if self._asked_in_place(chat_id):
             return None
         owner = self._owner_dm()
         return owner if owner and owner != chat_id else None
@@ -1239,11 +1248,18 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     async def _send_exec_approval_prompt(self, prompt) -> SendResult:
         """The approval as a question with Ghostly buttons (once/session/always/deny); a tap comes back as a press.
-        Asked in a colleague's DM (not the owner's), the card goes to the owner's DM, where only the owner answers,
-        and the colleague gets one line saying so."""
+        Asked in a colleague's DM (not the owner's) or in a group the owner is not a member of, the card goes to the
+        owner's DM, where only the owner answers, and the asking chat gets one line saying so."""
         self._load_chats()
         origin = prompt.chat_id
         owner = self._routes_to_owner(origin)
+        if not owner and origin.startswith(GROUP_PREFIX) and not self._asked_in_place(origin):
+            # Nobody in that group may answer it and there is no owner's DM to ask in: a decline, so no text prompt
+            # follows in the group and the command does not run.
+            logger.warning("[ghostly] approval asked in %s declined: no owner in the group and no owner's chat", origin)
+            error = "no owner's chat to ask in"
+            return SendResult(success=False, error=error,
+                              raw_response={"success": False, "code": "egress_declined", "error": error})
         card_chat = owner or origin
         if not owner and not origin.startswith(GROUP_PREFIX) and not _may_see_commands(self.chats.get(origin) or {}):
             # No owner's DM takes the card: asked here, the chat would see the command and could not answer it. A
@@ -1263,7 +1279,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         text = prompt.text.strip() + "\n\nTap a button (or reply /approve or /deny)."
         if owner:
             who = (self.chats.get(origin) or {}).get("name") or (self.chats.get(origin) or {}).get("label") or origin[:8]
-            text = f"🔐 Approval request from the chat with {who}:\n\n{text}"
+            where = who if origin.startswith(GROUP_PREFIX) else f"the chat with {who}"
+            text = f"🔐 Approval request from {where}:\n\n{text}"
         code, payload, err = await _cli(args, stdin=text)
         error = _cli_error(args, code, payload, err)
         # Only a colleague (or a delegate) sees the command; a contact, auto-added strangers included, never does.
@@ -1379,10 +1396,10 @@ class GhostlyAdapter(BasePlatformAdapter):
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         chat = self.chats.get(chat_id) or {"role": "group" if chat_id.startswith(GROUP_PREFIX) else "contact"}
-        if ((metadata or {}).get("is_approval_prompt") and not chat_id.startswith(GROUP_PREFIX)
-                and not _may_see_commands(chat)):
-            # The gateway's text prompt, when a card could not go out, carries the command. (A group's approval is
-            # still asked in the group, card or text.)
+        if ((metadata or {}).get("is_approval_prompt") and not _may_see_commands(chat)
+                and not (chat_id.startswith(GROUP_PREFIX) and self._asked_in_place(chat_id))):
+            # The gateway's text prompt, when a card could not go out, carries the command. (A group the owner is a
+            # member of still has its approvals asked there, card or text.)
             logger.info("[ghostly] approval text kept out of %s", chat_id)
             return SendResult(success=True)
         replacement = _outbound_for_notice(chat, content)
