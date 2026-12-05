@@ -659,7 +659,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         # Approvals asked in a colleague's DM and shown in the owner's instead (oldest first):
         # {"owner": chat, "message": card id, "session": key, "origin": colleague chat, "command": short text}.
         self._routed: List[Dict[str, str]] = []
-        # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it.
+        # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it (until a reply
+        # or a file goes out below it).
         self._status_ids: Dict[tuple, str] = {}
         # (profile, chat id) -> the last event queued behind a received file of that chat (kept in order, off the stream).
         self._lanes: Dict[tuple, asyncio.Task] = {}
@@ -1421,6 +1422,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         result = await _deliver(chat_id, content)
         if result.get("error"):
             return SendResult(success=False, error=str(result["error"]))
+        self._forget_status(chat_id)
         return SendResult(success=True, message_id=result.get("message_id") or None)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
@@ -1450,7 +1452,8 @@ class GhostlyAdapter(BasePlatformAdapter):
                                     metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         """The gateway's lifecycle/warning lines ("⏳ Still waiting for the other Hermes process…" every 15 s, context
         and compression notes). Groups, peers and contacts get none of them (one line each, piling up, read as noise
-        and can set off another agent); the owner's DM gets one bubble per status kind, edited in place."""
+        and can set off another agent); the owner's DM gets one bubble per status kind, edited in place while no
+        reply or file went out below it."""
         chat = self.chats.get(chat_id) or {"role": "group" if chat_id.startswith(GROUP_PREFIX) else "contact"}
         if chat_id.startswith(GROUP_PREFIX) or chat.get("role", "contact") != "owner":
             logger.info("[ghostly] status kept out of %s (%s): %s", chat_id, status_key, (content or "").strip()[:200])
@@ -1471,6 +1474,12 @@ class GhostlyAdapter(BasePlatformAdapter):
             self._status_ids[key] = str(result.message_id)
         return result
 
+    def _forget_status(self, chat_id: str) -> None:
+        """A message went out below this chat's status bubbles: the next status is a new message, not an edit of a
+        bubble above it (from an earlier turn, maybe hours up) that the owner would never see change."""
+        for key in [k for k in self._status_ids if k[0] == str(chat_id)]:
+            del self._status_ids[key]
+
     async def _file_result(self, chat_id: str, path: str, caption: Optional[str], voice: bool = False) -> SendResult:
         self._load_chats()
         if caption and caption.strip():
@@ -1478,6 +1487,8 @@ class GhostlyAdapter(BasePlatformAdapter):
             if text.get("error"):
                 return SendResult(success=False, error=str(text["error"]))
         result = await _send_file(chat_id, path, voice=voice)
+        if not result.get("error"):
+            self._forget_status(chat_id)
         return SendResult(success=not result.get("error"), error=result.get("error"))
 
     async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None,

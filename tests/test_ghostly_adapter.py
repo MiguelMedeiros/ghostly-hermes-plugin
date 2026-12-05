@@ -498,6 +498,24 @@ def test_lifecycle_statuses_stay_out_of_groups_and_peers_and_edit_one_bubble_for
     assert edits[-1][-1] == "STDIN=⏳ Still waiting (45s)..."
 
 
+def test_a_status_after_a_reply_is_a_new_bubble_not_an_edit_of_the_one_above_the_reply(env):
+    """A status bubble is edited in place only while it is the chat's last message from the agent. Once a reply went
+    out below it (the next turn, hours later), the next status of that kind is a new message the owner sees, not an
+    edit of a bubble scrolled out of view."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⚠️ Context is 85% full")).success
+    assert run(adapter.send("OWNERDM", "Done: the build passes.")).success
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⚠️ Context is 90% full")).success
+    # An older gateway's lifecycle line through send() after a file went out: a new bubble too.
+    run(adapter.send_image_file("OWNERDM", str(tmp / "chats.json")))
+    assert run(adapter.send("OWNERDM", "⚡ Interrupting current task (4 min elapsed). I'll respond shortly.")).success
+    assert [c for c in calls(tmp) if c[:1] == ["edit"]] == []
+    assert [c[-1] for c in calls(tmp) if c[:2] == ["send", "OWNERDM"]] == [
+        "STDIN=⚠️ Context is 85% full", "STDIN=Done: the build passes.", "STDIN=⚠️ Context is 90% full",
+        "STDIN=⚡ Interrupting current task (4 min elapsed). I'll respond shortly."]
+
+
 def test_lifecycle_lines_sent_as_ordinary_messages_stay_out_of_groups_and_peers(env):
     """A gateway from before ``send_or_update_status`` sends each lifecycle line through ``send``, so "⏳ Still
     waiting…", "⚡ Interrupting…" and "✅ Background task finished" would land in a group. A group and a peer get none;
