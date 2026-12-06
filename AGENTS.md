@@ -76,6 +76,11 @@ Use the id from `ghostly chat list` (step 4): a cron report sent to a label arri
 that chat's session, so you won't have seen it when your owner answers it. With a label, the gateway
 log warns at start: `[ghostly] home chat <label> is a label: … set GHOSTLY_HOME_CHANNEL=<id>`.
 
+If you will have `coordinator` or `agent_peer` chats (step 4), also merge the `gateway.bot_loop_guard`
+block from [config/gateway-ghostly.yaml](config/gateway-ghostly.yaml). Without it, a newer Hermes drops a peer's message that follows your reply to it, so
+a coordinator writing within 10 minutes of your answer is never read. The gateway log warns at start:
+`[ghostly] the gateway's bot loop guard (…) drops messages from peer chats …`.
+
 ## 4. Choose who you talk to
 
 Write `~/.hermes/ghostly-platform/chats.json` (mode 600) from
@@ -128,6 +133,7 @@ with `deliver=ghostly`.
 | `[ghostly] ghostly CLI not found` | Put `ghostly` on the gateway's `PATH`, or set `GHOSTLY_BIN` in `~/.hermes/.env`. |
 | No 👀 and no reply | `ghostly daemon status`; then check the chat id is in `chats.json` with `"role": "owner"`. |
 | `no mention, skipping message ... (mentions_only)` | Delivery works: that group only wakes you on a mention (or your owner's messages). Mention the agent, or drop `mentions_only`. |
+| `Bot loop guard ended a bot exchange in ghostly chat … (reply_to_reply …)` | Set `gateway.bot_loop_guard` from [config/gateway-ghostly.yaml](config/gateway-ghostly.yaml) (`bot_replies_expect_reply: true`, `max_hops: 100`). |
 | `ignoring message from unknown chat` | The CLI could not resolve that chat on this profile. Check `ghostly chat list`. |
 | Every message answered twice | Another listener (an old bridge script) also answers. Keep only the plugin with `inbound: true`. |
 | `is not valid JSON` in the log | Fix `chats.json`; the previous allowlist stays in use until then. |

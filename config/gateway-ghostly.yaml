@@ -36,6 +36,15 @@ streaming:
 
 group_sessions_per_user: true
 
+# Needed when chats.json has a `coordinator` or `agent_peer` chat. Their messages are marked as a bot's, and a
+# gateway with the bot loop guard's chain rules drops a peer's message that comes after your reply to it
+# (`reply_to_reply`) and every message past max_hops, until 10 quiet minutes pass. The budget (20 bot messages
+# per 5 minutes) still stops two agents looping. This block applies to every platform of the gateway.
+gateway:
+  bot_loop_guard:
+    bot_replies_expect_reply: true
+    max_hops: 100
+
 # Optional: voice notes in (speech to text) and out (text to speech). Any provider Hermes supports works;
 # keys go in ~/.hermes/.env, never in this file.
 # stt:

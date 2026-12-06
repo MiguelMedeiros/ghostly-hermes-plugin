@@ -54,6 +54,12 @@ then `hermes plugins enable ghostly-platform`.
 | `contact` | Anyone else. Reply only. Unknown chats that write in are added with this role. |
 | `group` | Each message is prefixed with its author. `"mentions_only": true` wakes Hermes only on a mention, except for the owner's messages. |
 
+A Hermes whose bot loop guard has the chain rules drops a peer's message that follows your
+reply to it (`reply_to_reply`), and every one past `max_hops`, until the chat is quiet for 10
+minutes. With an `agent_peer` or `coordinator` chat, set `gateway.bot_loop_guard` as in
+[config/gateway-ghostly.yaml](config/gateway-ghostly.yaml) (`bot_replies_expect_reply: true`,
+`max_hops: 100`); the gateway log warns at start while it is not set.
+
 Your member keys in groups can also go in `~/.hermes/ghostly-platform/owner_keys.txt`, one per line
 (read again when it changes), for example when you write from a second device.
 
