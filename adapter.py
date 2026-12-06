@@ -860,8 +860,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         peers = [c.get("label") or cid for cid, c in self.chats.items() if isinstance(c, dict) and c.get("role") in PEER_ROLES]
         problem = _peer_chain_problem() if self.inbound and peers and not is_reconnect else ""
         if problem:
-            logger.warning("[ghostly] the gateway's bot loop guard (%s) drops messages from peer chats %s unread; set gateway.bot_loop_guard.bot_replies_expect_reply: true and max_hops: %d "
-                           "in config.yaml", problem, ", ".join(sorted(peers)), PEER_MAX_HOPS)
+            logger.warning("[ghostly] the gateway's bot loop guard (%s) drops messages from peer chats %s unread; "
+                           "set gateway.bot_loop_guard.bot_replies_expect_reply: true and max_hops: %d in config.yaml", problem, ", ".join(sorted(peers)), PEER_MAX_HOPS)
         return True
 
     async def disconnect(self) -> None:
