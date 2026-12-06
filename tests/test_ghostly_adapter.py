@@ -727,6 +727,43 @@ def test_home_chat_given_as_a_label_warns_at_start_with_the_id(env, monkeypatch,
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
+def test_a_loop_guard_that_drops_a_peers_next_message_warns_at_start(env, monkeypatch, caplog):
+    # A newer gateway's chain rules drop a peer's message after our reply to it (reply_to_reply) and past max_hops.
+    import types
+    import gateway.bot_loop_guard as guard
+    mod, _, chats = env
+    settings = types.SimpleNamespace(enabled=True, max_events=20, window_seconds=300.0, cooldown_seconds=600.0,
+                                     max_hops=4, bot_replies_expect_reply=False)
+    monkeypatch.setattr(guard, "load_settings", lambda: settings, raising=False)
+    caplog.set_level("WARNING")
+
+    def warned(**connect):
+        caplog.clear()
+        adapter = make_adapter(mod)[0]
+        adapter._listen_loop = adapter._watch_chats = lambda *a: asyncio.sleep(0)
+        assert run(adapter.connect(**connect)) is True
+        return [r.getMessage() for r in caplog.records if "loop guard" in r.getMessage()]
+
+    assert warned() == [
+        "[ghostly] the gateway's bot loop guard (bot_replies_expect_reply: false, max_hops: 4) drops messages from peer "
+        "chats peer unread; set gateway.bot_loop_guard.bot_replies_expect_reply: true and max_hops: 100 in config.yaml"]
+    assert warned(is_reconnect=True) == []
+    settings.bot_replies_expect_reply = True
+    assert warned() == ["[ghostly] the gateway's bot loop guard (max_hops: 4) drops messages from peer chats peer "
+                        "unread; set gateway.bot_loop_guard.bot_replies_expect_reply: true and max_hops: 100 in config.yaml"]
+    settings.max_hops = 100
+    assert warned() == []
+    settings.max_hops, settings.enabled = 4, False
+    assert warned() == []
+    # An older gateway's guard is only the budget: nothing drops a peer's next message.
+    monkeypatch.setattr(guard, "load_settings", lambda: types.SimpleNamespace(enabled=True, max_events=20), raising=False)
+    assert warned() == []
+    settings.enabled = True
+    monkeypatch.setattr(guard, "load_settings", lambda: settings, raising=False)
+    chats.write_text(json.dumps({"OWNERDM": {"label": "owner", "role": "owner"}}))
+    assert warned() == []                                                   # no peer chat, nothing to lose
+
+
 def test_delegate_speaks_for_the_owner_but_keeps_the_exceptions_in_the_prompt(env):
     mod, _, chats = env
     data = json.loads(chats.read_text())

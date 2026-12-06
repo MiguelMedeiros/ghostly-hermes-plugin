@@ -78,6 +78,9 @@ SECRET_GUARD_EXIT = 5
 _FALLBACK_BIN = os.path.expanduser("~/.local/bin/ghostly")
 GROUP_PREFIX = "group:"
 PEER_ROLES = frozenset({"coordinator", "agent_peer"})
+# The gateway's bot loop guard hops a peer chat needs: a coordinator writing more often than every cooldown never ends
+# its chain, and its 5th message (default max_hops 4) would be dropped. The 20-per-5-min budget still stops a real loop.
+PEER_MAX_HOPS = 100
 _APPROVAL_CHOICES = frozenset({"once", "session", "always", "deny"})
 DEFAULT_OWNER_NAME = "the owner"
 DEFAULT_AGENT_NAME = "Hermes"
@@ -436,6 +439,23 @@ def _ghostly_bin() -> Optional[str]:
 
 def _home_chat() -> str:
     return (_get_scoped_secret("GHOSTLY_HOME_CHANNEL", "") or "").strip()
+
+
+def _peer_chain_problem() -> str:
+    """What in the gateway's bot loop guard drops a peer agent's messages ("" when nothing does): with
+    ``bot_replies_expect_reply`` off, a peer's message after our reply to it starts no turn (``reply_to_reply``)
+    until 10 quiet minutes pass, and ``max_hops`` caps the rest. A gateway without these chain rules drops none."""
+    try:
+        from gateway.bot_loop_guard import load_settings
+        settings = load_settings()
+    except Exception:
+        return ""
+    if not getattr(settings, "enabled", False) or not hasattr(settings, "bot_replies_expect_reply"):
+        return ""
+    problems = [] if settings.bot_replies_expect_reply else ["bot_replies_expect_reply: false"]
+    if getattr(settings, "max_hops", PEER_MAX_HOPS) < PEER_MAX_HOPS:
+        problems.append(f"max_hops: {settings.max_hops}")
+    return ", ".join(problems)
 
 
 def _hermes_home() -> Path:
@@ -837,6 +857,11 @@ class GhostlyAdapter(BasePlatformAdapter):
         if home and home not in self.chats and labelled and not is_reconnect:
             logger.warning("[ghostly] home chat %s is a label: cron reports won't reach its session; "
                            "set GHOSTLY_HOME_CHANNEL=%s", home, labelled[0])
+        peers = [c.get("label") or cid for cid, c in self.chats.items() if isinstance(c, dict) and c.get("role") in PEER_ROLES]
+        problem = _peer_chain_problem() if self.inbound and peers and not is_reconnect else ""
+        if problem:
+            logger.warning("[ghostly] the gateway's bot loop guard (%s) drops messages from peer chats %s unread; "
+                           "set gateway.bot_loop_guard.bot_replies_expect_reply: true and max_hops: %d in config.yaml", problem, ", ".join(sorted(peers)), PEER_MAX_HOPS)
         return True
 
     async def disconnect(self) -> None:
