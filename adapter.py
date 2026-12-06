@@ -1201,6 +1201,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         await self._close_card(chat_id, message_id, button)
         if count == 0:
             await _send_text(chat_id, "⏱️ That request had already expired: the command did not run.")
+            self._forget_status(chat_id)
         elif routed:
             await self._tell_origin(routed, button)
 
@@ -1284,6 +1285,7 @@ class GhostlyAdapter(BasePlatformAdapter):
             return False
         logger.info("[ghostly] %s answered %d routed approval(s)", words[0].lower(), answered)
         await _send_text(chat_id, "✅ Done." if choice != "deny" else "🚫 Denied.")
+        self._forget_status(chat_id)
         return True
 
     # ---- exec approvals as buttons ---------------------------------------------------------------
@@ -1314,6 +1316,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         error = _cli_error(args, code, payload, err)
         if error:
             return SendResult(success=False, error=error)
+        self._forget_status(card_chat)
         message_id = str(payload.get("messageId") or payload.get("id") or "")
         if message_id:
             self._approvals[(card_chat, message_id)] = prompt.session_key

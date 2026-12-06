@@ -1545,6 +1545,38 @@ def test_a_late_press_says_the_command_did_not_run(env, monkeypatch):
     assert "expired" in (tmp / "calls.log").read_text()
 
 
+def test_a_status_after_an_approval_card_or_its_answer_line_is_a_new_bubble(env, monkeypatch):
+    """The approval card and the line a press answers with go out below the owner's status bubbles too (not through
+    ``send``): the next status is a new message under them, not an edit of a bubble above the card."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 0)
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⏳ Still waiting (15s)...")).success
+    card = run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM")))
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⏳ Still waiting (30s)...")).success
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": card.message_id,
+                               "button": "once", "by": "OWNERDM"}))
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⏳ Still waiting (45s)...")).success
+    assert [c for c in calls(tmp) if c[:1] == ["edit"]] == []
+    statuses = [c[-1] for c in _sends_to(tmp, "OWNERDM") if c[-1].startswith("STDIN=⏳")]
+    assert statuses == ["STDIN=⏳ Still waiting (15s)...", "STDIN=⏳ Still waiting (30s)...",
+                        "STDIN=⏳ Still waiting (45s)..."]
+
+
+def test_a_status_after_the_done_line_of_a_typed_approve_is_a_new_bubble(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⚠️ Context is 85% full")).success
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert "STDIN=✅ Done." in [c[-1] for c in _sends_to(tmp, "OWNERDM")]
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⚠️ Context is 90% full")).success
+    assert [c for c in calls(tmp) if c[:1] == ["edit"]] == []
+
+
 def test_the_owner_answering_another_agents_question_in_the_group_is_not_a_turn(env):
     """Allow once / a tap / /approve in reply to ANOTHER member's message is that agent's answer: no turn here.
     The same reply to my own message, or with a mention of me, still reaches me."""
