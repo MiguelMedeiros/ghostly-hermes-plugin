@@ -37,7 +37,9 @@ case "$1 $2" in
   "listen "*) if [ -f "$dir/listen-error" ]; then cat "$dir/listen-error" >&2; exit 1; fi
              if [ -n "$prof" ]; then cat "$dir/events-$prof.jsonl"; else cat "$dir/events.jsonl"; fi;;
   *) if [ "$1" = "send" ] && printf '%s' "$stdin" | grep -q SECRETSEED; then echo '{"error":{"code":"secret"}}'; exit 5; fi
-     echo '{"messageId":"m1","delivery":"sent"}';;
+     # With a msg-seq file each message gets its own id (m1, m2, ...); else every one is m1.
+     if [ -f "$dir/msg-seq" ]; then n=$(( $(cat "$dir/msg-seq") + 1 )); echo "$n" > "$dir/msg-seq"; else n=1; fi
+     echo "{\"messageId\":\"m$n\",\"delivery\":\"sent\"}";;
 esac
 """
 
@@ -1457,11 +1459,84 @@ def test_a_chats_json_left_invalid_is_logged_once_not_at_every_check(env, monkey
     assert list(adapter.chats) == ["NEWDM"]             # the file fixed is read again
 
 
-def _approval_prompt(chat_id, session_key="sk1"):
+def _approval_prompt(chat_id, session_key="sk1", request_id="req-1", command="rm -rf x"):
     from gateway.platforms.base import ExecApprovalPrompt
-    return ExecApprovalPrompt(chat_id=chat_id, session_key=session_key, text="⚠️ run?\n\nrm -rf x\n\nreason",
+    extra = {} if request_id is None else {"request_id": request_id}
+    return ExecApprovalPrompt(chat_id=chat_id, session_key=session_key, text=f"⚠️ run?\n\n{command}\n\nreason",
                               actions=[("Approve", "once", "primary"), ("Session", "session", ""), ("Deny", "deny", "danger")],
-                              command="rm -rf x", description="reason", smart_denied=False)
+                              command=command, description="reason", smart_denied=False, **extra)
+
+
+def _pending(monkeypatch, session_key, *commands):
+    """Real ``tools.approval`` queue entries waiting in ``session_key`` (request ids req-<command's first word>), each
+    with a card that shows the whole command; removed after the test."""
+    import tools.approval
+    # The entry class of the module the queue's own waiter lives in (tools.approval_gateway_wait, later approval.*).
+    _ApprovalEntry = sys.modules[tools.approval._await_gateway_decision.__module__]._ApprovalEntry
+    entries = []
+    for command in commands:
+        entry = _ApprovalEntry({"command": command, "request_id": "req-" + command.split()[0]})
+        entry.card_deny_only = False
+        entries.append(entry)
+    monkeypatch.setitem(tools.approval._gateway_queues, session_key, entries)
+    return entries
+
+
+def test_a_tap_answers_its_own_cards_request_not_the_sessions_oldest(env, monkeypatch):
+    """Two commands wait in one session, each with its card: Always on the second card answers the second only."""
+    mod, tmp, _ = env
+    (tmp / "msg-seq").write_text("0")
+    adapter, captured = make_adapter(mod)
+    ls, rm = _pending(monkeypatch, "sk1", "ls", "rm -rf ~/x")
+    assert run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id="req-ls", command="ls"))).message_id == "m1"
+    assert run(adapter._send_exec_approval_prompt(
+        _approval_prompt("OWNERDM", request_id="req-rm", command="rm -rf ~/x"))).message_id == "m2"
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m2", "button": "always", "by": "OWNERDM"}))
+    assert (ls.result, rm.result) == (None, "always")
+    assert not ls.event.is_set() and rm.event.is_set()
+    # The first card still answers its own request.
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "deny", "by": "OWNERDM"}))
+    assert (ls.result, rm.result) == ("deny", "always") and captured == []
+
+
+def test_a_tap_on_a_card_whose_request_settled_answers_nothing(env, monkeypatch):
+    """A card left open after its request timed out: a tap on it does not answer the request asked after it."""
+    mod, tmp, _ = env
+    (tmp / "msg-seq").write_text("0")
+    adapter, _ = make_adapter(mod)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id="req-ls", command="ls")))
+    (rm,) = _pending(monkeypatch, "sk1", "rm -rf ~/x")       # the first one is gone; the agent asks again
+    run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id="req-rm", command="rm -rf ~/x")))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert rm.result is None and not rm.event.is_set()
+    assert "expired" in (tmp / "calls.log").read_text()
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m2", "button": "deny", "by": "OWNERDM"}))
+    assert rm.result == "deny"
+
+
+def test_the_owner_typing_approve_answers_the_routed_cards_own_request(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    other, rm = _pending(monkeypatch, "peer-session", "ls", "rm -rf ~/x")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session", request_id="req-rm",
+                                                            command="rm -rf ~/x")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert (other.result, rm.result) == (None, "once") and captured == []
+
+
+def test_a_card_with_no_request_id_is_answered_by_typing_not_by_a_tap(env, monkeypatch):
+    """A Hermes before 0.23 names no request on the card: a tap would only reach the session's oldest, so it answers
+    nothing and says to type; the card stays open."""
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    ls, rm = _pending(monkeypatch, "sk1", "ls", "rm -rf ~/x")
+    prompt = _approval_prompt("OWNERDM", command="rm -rf ~/x")
+    monkeypatch.setattr(prompt, "request_id", None, raising=False)
+    run(adapter._send_exec_approval_prompt(prompt))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "always", "by": "OWNERDM"}))
+    assert (ls.result, rm.result) == (None, None) and captured == []
+    assert "reply /approve or /deny" in (tmp / "calls.log").read_text()
+    assert [c for c in calls(tmp) if c[0] == "button"] == []
 
 
 def test_exec_approval_goes_out_as_buttons_and_a_press_by_the_owner_resolves_it(env, monkeypatch):

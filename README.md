@@ -18,7 +18,8 @@ Setting it up with an AI agent? Point it at [AGENTS.md](AGENTS.md).
 
 ## Requirements
 
-- Hermes Agent 0.22 or newer, with its gateway.
+- Hermes Agent 0.22 or newer, with its gateway. Approval buttons need 0.23 or newer; on 0.22, reply `/approve` or
+  `/deny` instead.
 - The [Ghostly CLI](https://github.com/MiguelMedeiros/ghostly/tree/main/packages/cli) 1.5.0 or newer
   (`npm install -g @ghostlytools/cli`, Node 22.12+), with a profile and its daemon running
   (`ghostly daemon status`).

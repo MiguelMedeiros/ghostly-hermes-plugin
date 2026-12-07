@@ -633,6 +633,18 @@ def _log_gap(event: Dict[str, Any], profile: Optional[str] = None) -> None:
                        "never reached the gateway", where)
 
 
+def _resolve_card(session_key: str, choice: str, request_id: Optional[str]) -> int:
+    """A tap on a card answers that card's own request only: none when it already settled, never the next one queued in
+    the session. A card with no request id (a Hermes before 0.23 names none) resolves nothing."""
+    if not request_id:
+        return 0
+    import tools.approval
+    card = getattr(tools.approval, "resolve_gateway_approval_card", None)
+    if card is not None:
+        return card(session_key, choice, request_id)
+    return tools.approval.resolve_gateway_approval(session_key, choice, request_id=request_id)
+
+
 class GhostlyAdapter(BasePlatformAdapter):
     """Ghostly chats as gateway sessions; outbound always, inbound when ``extra.inbound`` is on."""
 
@@ -674,10 +686,11 @@ class GhostlyAdapter(BasePlatformAdapter):
         self._seen_tasks: set = set()       # the workers that run the 👀 reacts (at most SEEN_REACTS_AT_ONCE)
         self._seen_pending: collections.deque = collections.deque()   # CLI args of the reacts waiting, oldest first
         self._seen_skipped = 0
-        # (chat id, question message id) -> session key of an exec approval waiting on its buttons.
-        self._approvals: Dict[tuple, str] = {}
+        # (chat id, question message id) -> (session key, request id) of an exec approval waiting on its buttons.
+        self._approvals: Dict[tuple, Tuple[str, Optional[str]]] = {}
         # Approvals asked in a colleague's DM and shown in the owner's instead (oldest first):
-        # {"owner": chat, "message": card id, "session": key, "origin": colleague chat, "command": short text}.
+        # {"owner": chat, "message": card id, "session": key, "request": request id or None, "origin": colleague chat,
+        #  "command": short text}.
         self._routed: List[Dict[str, str]] = []
         # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it (until a reply
         # or a file goes out below it).
@@ -1214,11 +1227,15 @@ class GhostlyAdapter(BasePlatformAdapter):
         if not allowed:
             logger.warning("[ghostly] approval press in %s by %s refused: not the owner", chat_id[:12], member[:12] or "chat")
             return
-        session_key = self._approvals.pop(key)
+        session_key, request_id = self._approvals[key]
+        if not request_id:
+            # This Hermes does not say which request the card is for: a tap could only answer the session's oldest.
+            await _send_text(chat_id, "🔐 This card can't be answered by a tap: reply /approve or /deny.")
+            return
+        del self._approvals[key]
         routed = self._pop_routed(chat_id, message_id)
         try:
-            from tools.approval import resolve_gateway_approval
-            count = resolve_gateway_approval(session_key, button)
+            count = _resolve_card(session_key, button, request_id)
         except Exception:
             logger.exception("[ghostly] could not resolve the approval from a button")
             count = 0
@@ -1295,9 +1312,12 @@ class GhostlyAdapter(BasePlatformAdapter):
         for routed in (mine if resolve_all else mine[:1]):
             self._routed.remove(routed)
             self._approvals.pop((routed["owner"], routed["message"]), None)
+            # Its own request when the card names one (else the session's oldest, as a typed /approve does in Hermes).
+            extra = {"request_id": routed["request"]} if routed.get("request") else {}
+            if reason:
+                extra["reason"] = reason
             try:
-                count = resolve_gateway_approval(routed["session"], choice, reason=reason) if reason else \
-                    resolve_gateway_approval(routed["session"], choice)
+                count = resolve_gateway_approval(routed["session"], choice, **extra)
             except Exception:
                 logger.exception("[ghostly] could not resolve a routed approval")
                 count = 0
@@ -1343,15 +1363,16 @@ class GhostlyAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=error)
         self._forget_status(card_chat)
         message_id = str(payload.get("messageId") or payload.get("id") or "")
+        request_id = getattr(prompt, "request_id", None)
         if message_id:
-            self._approvals[(card_chat, message_id)] = prompt.session_key
+            self._approvals[(card_chat, message_id)] = (prompt.session_key, request_id)
         if not owner:
             return SendResult(success=True, message_id=message_id or None)
         command = " ".join(str(prompt.command or "").split())
         command = command if len(command) <= 160 else command[:157] + "…"
         if message_id:
             self._routed.append({"owner": owner, "message": message_id, "session": prompt.session_key,
-                                 "origin": origin, "command": command})
+                                 "request": request_id, "origin": origin, "command": command})
         await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
         # No message id back: the card is not in this chat, so a timeout notice is posted here, not edited in.
         return SendResult(success=True)
