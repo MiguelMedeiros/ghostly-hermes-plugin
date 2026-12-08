@@ -574,15 +574,25 @@ def _chunks(text: str, size: int = MAX_MESSAGE_LENGTH) -> List[str]:
 
 
 async def _send_text(chat: str, text: str) -> Dict[str, Any]:
-    last_id = ""
-    for part in _chunks(text):
+    """Each part of ``text`` in order. A failure after a part went out says what is in the chat already (the gateway's
+    ``partial_overflow``), so neither its retry nor its plain-text fallback sends the reply again from the top."""
+    last_id, shown = "", 0
+    parts = _chunks(text)
+    for sent, part in enumerate(parts):
         args = _send_args(chat)
         code, payload, err = await _cli(args, stdin=part)
         if code == SECRET_GUARD_EXIT:
             await _cli(_send_args(chat), stdin="⚠️ The reply looked like it held a secret, so it was blocked.")
         error = _cli_error(args, code, payload, err)
         if error:
-            return send_error(error)
+            failed = send_error(error)
+            if code == SECRET_GUARD_EXIT:
+                failed["secret_guard"] = True
+            if sent:
+                failed.update(partial_overflow=True, delivered_chunks=sent, total_chunks=len(parts),
+                              delivered_prefix=text[:shown], last_message_id=last_id)
+            return failed
+        shown = text.index(part, shown) + len(part)   # a part is the rest of the text, stripped at both ends
         last_id = str(payload.get("messageId") or payload.get("id") or last_id)
     return {"success": True, "platform": "ghostly", "chat_id": chat, "message_id": last_id}
 
@@ -1449,9 +1459,16 @@ class GhostlyAdapter(BasePlatformAdapter):
             return await self.send_or_update_status(chat_id, "lifecycle", content, metadata=metadata)
         result = await _deliver(chat_id, content)
         if result.get("error"):
-            return SendResult(success=False, error=str(result["error"]))
+            # What went out before the failure, and a secret guard refusal, for _send_with_retry (see _send_text).
+            return SendResult(success=False, error=str(result["error"]), raw_response=result)
         self._forget_status(chat_id)
         return SendResult(success=True, message_id=result.get("message_id") or None)
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """A reply the secret guard refused: sent again (a retry, the gateway's plain-text fallback) it is refused again
+        and the chat gets a second warning."""
+        raw = result.raw_response
+        return isinstance(raw, dict) and bool(raw.get("secret_guard"))
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """edit/1 (`ghostly edit` / `group edit`): the other side sees the text replaced, marked edited.
