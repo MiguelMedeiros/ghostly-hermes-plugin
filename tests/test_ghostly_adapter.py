@@ -1470,14 +1470,16 @@ def _approval_prompt(chat_id, session_key="sk1", request_id="req-1", command="rm
 
 
 def _pending(monkeypatch, session_key, *commands):
-    """Real ``tools.approval`` queue entries waiting in ``session_key`` (request ids req-<command's first word>), each
-    with a card that shows the whole command; removed after the test."""
+    """Real ``tools.approval`` queue entries waiting in ``session_key`` (request ids req-<command's first word>, then -2,
+    -3 for a repeated one), each with a card that shows the whole command; removed after the test."""
     import tools.approval
     # The entry class of the module the queue's own waiter lives in (tools.approval_gateway_wait, later approval.*).
     _ApprovalEntry = sys.modules[tools.approval._await_gateway_decision.__module__]._ApprovalEntry
     entries = []
     for command in commands:
-        entry = _ApprovalEntry({"command": command, "request_id": "req-" + command.split()[0]})
+        rid = "req-" + command.split()[0]
+        seen = sum(1 for e in entries if e.data["command"] == command)
+        entry = _ApprovalEntry({"command": command, "request_id": rid + (f"-{seen + 1}" if seen else "")})
         if hasattr(entry, "card_deny_only"):        # Hermes 0.23+: born Deny-only until its card shows the command
             entry.card_deny_only = False
         entries.append(entry)
@@ -1527,35 +1529,70 @@ def test_the_owner_typing_approve_answers_the_routed_cards_own_request(env, monk
     assert (other.result, rm.result) == (None, "once") and captured == []
 
 
-def test_a_card_with_no_request_id_is_answered_by_typing_not_by_a_tap(env, monkeypatch):
-    """A Hermes before 0.23 names no request on the card: a tap would only reach the session's oldest, so it answers
-    nothing and says to type; the card stays open."""
+def test_a_card_with_no_request_id_answers_the_request_pending_with_its_command(env, monkeypatch):
+    """Hermes 0.22 names no request on the card: the card is for the one pending with its command, never the oldest."""
     mod, tmp, _ = env
     adapter, captured = make_adapter(mod)
     ls, rm = _pending(monkeypatch, "sk1", "ls", "rm -rf ~/x")
     run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id=None, command="rm -rf ~/x")))
-    # The tap arrives twice (the press event and the reply it sends): one line, not two.
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "always", "by": "OWNERDM"}))
+    assert (ls.result, rm.result) == (None, "always") and captured == []
+
+
+def test_a_card_with_no_request_id_finds_its_request_by_the_redacted_command_it_shows(env, monkeypatch):
+    """The card shows the command as the gateway redacted it; the request still holds it whole."""
+    import types
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    fake_run = types.SimpleNamespace(_redact_approval_command=lambda c: c.replace("s3cr3t", "***"))
+    monkeypatch.setitem(sys.modules, "gateway.run", fake_run)
+    ls, curl = _pending(monkeypatch, "sk1", "ls", "curl -H 'token: s3cr3t' x")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id=None, command="curl -H 'token: ***' x")))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert (ls.result, curl.result) == (None, "once") and captured == []
+
+
+def test_a_card_whose_request_cannot_be_told_apart_is_answered_by_typing_not_by_a_tap(env, monkeypatch):
+    """No request id and two pending with the card's command: a tap answers nothing and says to type, once (the tap
+    arrives as the press event and as the reply it sends); the card stays open."""
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    ls, rm1, rm2 = _pending(monkeypatch, "sk1", "ls", "rm -rf ~/x", "rm -rf ~/x")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("OWNERDM", request_id=None, command="rm -rf ~/x")))
     run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "always", "by": "OWNERDM"}))
     run(adapter._handle_event(dm("OWNERDM", "Always", press={"messageId": "m1", "button": "always", "label": "Always"})))
-    assert (ls.result, rm.result) == (None, None) and captured == []
+    assert (ls.result, rm1.result, rm2.result) == (None, None, None) and captured == []
     assert (tmp / "calls.log").read_text().count("can't be answered by a tap") == 1
     assert [c for c in calls(tmp) if c[0] == "button"] == []
 
 
-def test_a_typed_approve_for_a_routed_card_whose_request_settled_answers_nothing_else(env, monkeypatch):
+@pytest.mark.parametrize("request_id", ["req-ls", None], ids=["named", "hermes-0.22"])
+def test_a_typed_approve_for_a_routed_card_whose_request_settled_answers_nothing_else(env, monkeypatch, request_id):
     """The routed card's request timed out: /approve answers nothing (the line says so), neither a newer request of the
-    colleague's session nor the owner's own; the next /approve is the gateway's again."""
+    colleague's session nor the owner's own, with or without a request id on the card; the next /approve is the
+    gateway's again."""
     mod, tmp, _ = env
     adapter, captured = make_adapter(mod)
-    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session", request_id="req-ls",
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session", request_id=request_id,
                                                             command="ls")))
     (rm,) = _pending(monkeypatch, "peer-session", "rm -rf ~/x")
     (own,) = _pending(monkeypatch, "owner-session", "touch y")
     run(adapter._handle_event(dm("OWNERDM", "/approve always")))
     assert (rm.result, own.result) == (None, None) and captured == []
-    assert "expired" in (tmp / "calls.log").read_text()
+    log = (tmp / "calls.log").read_text()
+    assert "expired" in log and "approved (always)" not in log
     run(adapter._handle_event(dm("OWNERDM", "/approve")))
     assert len(captured) == 1
+
+
+def test_a_typed_approve_for_a_routed_card_with_no_request_id_answers_the_one_with_its_command(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    ls, rm = _pending(monkeypatch, "peer-session", "ls", "rm -rf ~/x")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session", request_id=None,
+                                                            command="rm -rf ~/x")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert (ls.result, rm.result) == (None, "once") and captured == []
 
 
 def test_exec_approval_goes_out_as_buttons_and_a_press_by_the_owner_resolves_it(env, monkeypatch):
