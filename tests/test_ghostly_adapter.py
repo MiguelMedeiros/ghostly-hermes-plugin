@@ -682,6 +682,40 @@ def test_secret_guard_refusal_is_a_failure_and_warns_the_chat(env):
     assert any("blocked" in c[-1] for c in calls(tmp))
 
 
+def test_a_secret_guard_refusal_is_final_for_the_gateways_retry(env):
+    """The gateway's own send path (retry, then a plain-text re-send of the reply) never sends the refused text again:
+    the guard would refuse it again and the chat would get its warning twice."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    result = run(adapter._send_with_retry("OWNERDM", "here SECRETSEED"))
+    assert not result.success and "secret guard" in result.error
+    sends = [c for c in calls(tmp) if c[0] == "send"]
+    assert len(sends) == 2 and "blocked" in sends[1][-1]   # the refused text, then its one warning
+
+
+def test_a_long_reply_whose_later_part_fails_is_never_sent_again_from_the_top(env, monkeypatch):
+    """Part 1 of a reply is in the chat when part 2 fails: the failure says so (the gateway's partial_overflow), so its
+    retry and plain-text fallback never send part 1 again, and the stream consumer can send only what is unseen."""
+    mod, _, _ = env
+    adapter, _ = make_adapter(mod)
+    sent = []
+
+    async def fake_cli(args, stdin=None, timeout=None):
+        if stdin is not None and "PARTTWO" in stdin:
+            return 1, {"error": {"code": "daemon", "message": "not running"}}, ""
+        sent.append(stdin)
+        return 0, {"messageId": f"m{len(sent)}"}, ""
+
+    monkeypatch.setattr(mod, "_cli", fake_cli)
+    text = "HEADLINE " + "a" * 3000 + "\n\nPARTTWO " + "b" * 1000
+    result = run(adapter._send_with_retry("OWNERDM", text))
+    assert not result.success and "not running" in result.error
+    assert sent == [text[:3009]]
+    raw = result.raw_response
+    assert raw["partial_overflow"] and (raw["delivered_chunks"], raw["total_chunks"]) == (1, 2)
+    assert raw["delivered_prefix"] == text[:3009] and raw["last_message_id"] == "m1"
+
+
 def test_files_go_out_natively_in_dms_only(env):
     mod, tmp, _ = env
     adapter, _ = make_adapter(mod)
