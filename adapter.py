@@ -688,6 +688,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         self._seen_skipped = 0
         # (chat id, question message id) -> (session key, request id) of an exec approval waiting on its buttons.
         self._approvals: Dict[tuple, Tuple[str, Optional[str]]] = {}
+        # Cards with no request id already told to answer by typing (a tap arrives as a press and as its reply).
+        self._typed_only_told: set = set()
         # Approvals asked in a colleague's DM and shown in the owner's instead (oldest first):
         # {"owner": chat, "message": card id, "session": key, "request": request id or None, "origin": colleague chat,
         #  "command": short text}.
@@ -1230,7 +1232,9 @@ class GhostlyAdapter(BasePlatformAdapter):
         session_key, request_id = self._approvals[key]
         if not request_id:
             # This Hermes does not say which request the card is for: a tap could only answer the session's oldest.
-            await _send_text(chat_id, "🔐 This card can't be answered by a tap: reply /approve or /deny.")
+            if key not in self._typed_only_told:
+                self._typed_only_told.add(key)
+                await _send_text(chat_id, "🔐 This card can't be answered by a tap: reply /approve or /deny.")
             return
         del self._approvals[key]
         routed = self._pop_routed(chat_id, message_id)
@@ -1291,7 +1295,8 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     async def _answer_routed_command(self, chat_id: str, text: str) -> bool:
         """``/approve [session|always|all]`` or ``/deny [all] [reason]`` typed in the owner's DM answers the oldest
-        approval routed there (all with ``all``). False when nothing routed is pending: the gateway handles it."""
+        approval routed there (all with ``all``), or says it expired. False when nothing routed is pending: the gateway
+        handles it."""
         words = text.strip().split()
         if not words or words[0].lower() not in ("/approve", "/deny"):
             return False
@@ -1312,6 +1317,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         for routed in (mine if resolve_all else mine[:1]):
             self._routed.remove(routed)
             self._approvals.pop((routed["owner"], routed["message"]), None)
+            self._typed_only_told.discard((routed["owner"], routed["message"]))
             # Its own request when the card names one (else the session's oldest, as a typed /approve does in Hermes).
             extra = {"request_id": routed["request"]} if routed.get("request") else {}
             if reason:
@@ -1326,8 +1332,11 @@ class GhostlyAdapter(BasePlatformAdapter):
                 answered += 1
                 await self._tell_origin(routed, choice)
         if not answered:
-            # Every routed one had expired: the typed command is for the owner's own session, if anything.
-            return False
+            # Every routed one had expired. The owner meant those cards: the command answers nothing else (not the
+            # owner's own session either); the next one, with nothing routed left, is the gateway's again.
+            await _send_text(chat_id, "⏱️ That request had already expired: the command did not run.")
+            self._forget_status(chat_id)
+            return True
         logger.info("[ghostly] %s answered %d routed approval(s)", words[0].lower(), answered)
         await _send_text(chat_id, "✅ Done." if choice != "deny" else "🚫 Denied.")
         self._forget_status(chat_id)
