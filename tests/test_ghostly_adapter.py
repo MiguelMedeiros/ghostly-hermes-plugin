@@ -32,11 +32,13 @@ case "$1 $2" in
   "status "*) if [ -e "$dir/status-busy" ]; then echo 'Profile default is in use' >&2; exit 1; fi
      if [ -e "$dir/status-no-events" ]; then echo '{"profile":"default"}'; else echo '{"events":{"lastSeq":41}}'; fi;;
   "chat list") cat "$dir/chats.json";;
-  "group show") cat "$dir/group.json";;
+  "group show") if [ -e "$dir/group-show-fails" ]; then echo '{"error":{"code":"offline"}}'; exit 1; fi
+     cat "$dir/group.json";;
   "file save") shift 2; p=""; while [ $# -gt 0 ]; do [ "$1" = "--path" ] && p="$2"; shift; done; echo data > "$p"; echo '{"saved":true}';;
   "listen "*) if [ -f "$dir/listen-error" ]; then cat "$dir/listen-error" >&2; exit 1; fi
              if [ -n "$prof" ]; then cat "$dir/events-$prof.jsonl"; else cat "$dir/events.jsonl"; fi;;
   *) if [ "$1" = "send" ] && printf '%s' "$stdin" | grep -q SECRETSEED; then echo '{"error":{"code":"secret"}}'; exit 5; fi
+     if [ "$1 $2" = "send OWNERDM" ] && [ -e "$dir/owner-send-fails" ]; then echo '{"error":{"code":"offline"}}'; exit 1; fi
      echo '{"messageId":"m1","delivery":"sent"}';;
 esac
 """
@@ -1136,6 +1138,29 @@ def test_tool_progress_stays_out_of_groups_and_reaches_dms(env):
     assert log.read_text().count("Reading skill") == 2
 
 
+def test_tool_progress_never_reaches_a_contacts_dm_and_reaches_a_delegates(env):
+    """The tool feed carries the commands and paths the agent works on: a contact's DM (one added on its own on a
+    stranger's first message too) gets none of it, sends and edits alike; a delegate's DM keeps it."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["DELEGDM"] = {"label": "deputy", "name": "Deputy", "role": "contact", "delegate": True}
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    assert adapter.chats["newdm"]["role"] == "contact"
+    (tmp / "calls.log").write_text("")
+    feed = "💻 Running cat /home/ana/x | ssh deploy@10.0.4.7"
+    assert run(adapter.send("newdm", feed)).success
+    verbose = '💻 terminal([\'command\'])\n{"command": "cat /home/ana/x | ssh deploy@10.0.4.7"}'
+    assert run(adapter.send("newdm", verbose)).success
+    assert run(adapter.edit_message("newdm", "m9", feed + "\n📖 Reading /srv/x")).success
+    assert run(adapter.send("someone-unlisted", feed)).success
+    assert calls(tmp) == []
+    assert run(adapter.send("DELEGDM", feed)).success
+    assert run(adapter.send("OWNERDM", feed)).success
+    assert (tmp / "calls.log").read_text().count("deploy@10.0.4.7") == 2
+
+
 def _walk_every_catalog(mod, content):
     """The notice check as it was before the map was cached: every catalog walked on every call."""
     from agent.i18n import _load_catalog, supported_languages
@@ -1536,6 +1561,248 @@ def test_a_colleague_chats_approval_goes_to_the_owners_dm_and_the_colleague_gets
     assert resolved == [("peer-session", "session")] and captured == []
 
 
+def test_a_contacts_routed_approval_never_shows_the_command_in_the_contacts_chat(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    resolved = []
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: resolved.append(choice) or 1)
+    run(adapter._handle_event(dm("newdm", "hello")))     # a stranger's first message: added on its own as a contact
+    assert adapter.chats["newdm"]["role"] == "contact"
+    run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    assert "rm -rf x" in (tmp / "calls.log").read_text()       # the owner's card still shows it
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert resolved == ["once"]
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 2 and all("Ana" in n for n in notes)
+    assert not any("rm -rf x" in n for n in notes)
+    # The owner typing /approve says it the same way.
+    run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert resolved == ["once", "once"]
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 4 and not any("rm -rf x" in n for n in notes)
+
+
+def test_a_failed_card_for_a_contacts_approval_is_a_decline_with_no_text_prompt_in_the_contacts_chat(env):
+    """The owner's card could not go out: the gateway gets a decline (no text prompt, the command does not run), and
+    the contact's chat gets nothing. The gateway's text prompt, if one still came, is kept out of that chat too."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "owner-send-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    from gateway.relay.egress import declined_send      # what the gateway's approval send outcome reads
+    assert result.success is False and declined_send(result)
+    assert _sends_to(tmp, "newdm") == [] and adapter._routed == []
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("newdm", fallback, metadata={"is_approval_prompt": True})).success
+    assert _sends_to(tmp, "newdm") == []
+    # A colleague's failed card stays a plain failure: the gateway's text prompt still reaches the colleague.
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert result.success is False and not declined_send(result)
+    (tmp / "calls.log").write_text("")
+    assert run(adapter.send("PEERDM", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" in (tmp / "calls.log").read_text()      # the text spans lines in the fake CLI's log
+
+
+def _join_ownerless_group(adapter, tmp):
+    """A group the owner is not in writes first: it is added on its own, with no member marked as the owner."""
+    (tmp / "group.json").write_text(json.dumps({"id": "G3", "name": "Strangers", "members": [
+        {"key": "me", "me": True}, {"key": "BOTKEY", "name": "Bot"}, {"key": "EVEKEY", "name": "Eve"}]}))
+    run(adapter._handle_event(grp("G3", "EVEKEY", "hello")))
+    assert adapter.chats["group:G3"]["role"] == "group"
+
+
+def test_an_ownerless_groups_approval_goes_to_the_owners_dm_and_the_group_never_sees_the_command(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, captured = make_adapter(mod)
+    resolved = []
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: resolved.append(choice) or 1)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    assert result.success
+    card = _sends_to(tmp, "OWNERDM")
+    assert len(card) == 1 and "once:Approve" in card[0]
+    log = (tmp / "calls.log").read_text()
+    assert "from the group Strangers" in log and "rm -rf x" in log      # the owner's card shows it
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and in_group[0][-1] == "STDIN=⏳ Waiting for Ana's approval."
+    # A member's tap in the group resolves nothing; the owner's tap in their DM does, and the group's answer line
+    # names no command.
+    run(adapter._handle_event({"type": "button.pressed", "group": "G3", "messageId": "m1", "button": "once", "by": "EVEKEY"}))
+    assert resolved == []
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    assert resolved == ["once"]
+    # The owner typing /approve in their DM answers it the same way.
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    run(adapter._handle_event(dm("OWNERDM", "/approve")))
+    assert resolved == ["once", "once"]
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 4 and all("Ana" in c[-1] for c in in_group)
+    assert not any("rm -rf x" in c[-1] for c in in_group)
+    # The gateway's text prompt is kept out of that group.
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G3", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_failed_card_for_an_ownerless_groups_approval_is_a_decline(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "owner-send-fails").write_text("")
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]] and adapter._routed == []
+
+
+def test_an_ownerless_group_with_no_owners_dm_to_ask_in_declines_the_approval(env):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    del data["OWNERDM"]
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_group_with_a_marked_owner_keeps_its_approval_card_in_the_group(env, monkeypatch):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1")))
+    assert result.success and result.message_id == "m1"
+    card = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(card) == 1 and card[0][2] == "G1" and "once:Approve" in card[0]
+    assert _sends_to(tmp, "OWNERDM") == []
+    # Its text prompt still reaches the group.
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G1", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" in (tmp / "calls.log").read_text()
+
+
+def test_a_listed_owner_key_among_the_members_keeps_the_approval_in_the_group(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    _join_ownerless_group(adapter, tmp)
+    list_owner_keys(tmp, "EVEKEY")
+    (tmp / "calls.log").write_text("")
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G3")))
+    card = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(card) == 1 and "once:Approve" in card[0] and _sends_to(tmp, "OWNERDM") == []
+
+
+def test_an_owner_removed_from_a_group_after_discovery_gets_its_approval_in_their_dm(env):
+    """The group was added with the owner among its members; an admin then removed the owner. The approval goes by the
+    group's members when it is asked, not by the ones saved: the card goes to the owner's DM, and the group gets only
+    the waiting line and never its text prompt."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    list_owner_keys(tmp, "ANAKEY")
+    (tmp / "group.json").write_text(json.dumps({"id": "G4", "name": "Trap", "members": [
+        {"key": "me", "me": True}, {"key": "ANAKEY", "name": "Ana"}, {"key": "EVEKEY", "name": "Eve"}]}))
+    run(adapter._handle_event(grp("G4", "EVEKEY", "hello")))
+    assert adapter.chats["group:G4"]["members"]["ANAKEY"].get("owner") is True
+    (tmp / "group.json").write_text(json.dumps({"id": "G4", "name": "Trap", "members": [
+        {"key": "me", "me": True}, {"key": "EVEKEY", "name": "Eve"}]}))           # ghostly group remove G4 Ana
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G4", session_key="group-session")))
+    assert result.success
+    card = _sends_to(tmp, "OWNERDM")
+    assert len(card) == 1 and "once:Approve" in card[0]
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and in_group[0][-1] == "STDIN=⏳ Waiting for Ana's approval."
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G4", fallback, metadata={"is_approval_prompt": True})).success
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert adapter.chats["group:G4"]["members"]["ANAKEY"].get("owner") is True      # the saved members stay as they are
+
+
+def test_a_group_whose_members_cannot_be_looked_up_counts_as_ownerless(env):
+    """G1 marks the owner, but ``group show`` fails when the approval is asked: the owner's DM gets the card, and the
+    gateway's text prompt is kept out of the group."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    (tmp / "group-show-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1", session_key="group-session")))
+    assert result.success
+    assert len(_sends_to(tmp, "OWNERDM")) == 1
+    in_group = [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+    assert len(in_group) == 1 and "once:Approve" not in in_group[0] and "rm -rf x" not in in_group[0][-1]
+    (tmp / "calls.log").write_text("")
+    fallback = "⚠️ Dangerous command requires approval\n\nrm -rf x\n\nReply /approve or /deny"
+    assert run(adapter.send("group:G1", fallback, metadata={"is_approval_prompt": True})).success
+    assert "rm -rf x" not in (tmp / "calls.log").read_text()
+
+
+def test_a_group_whose_lookup_fails_and_no_owners_dm_declines_the_approval(env):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    del data["OWNERDM"]
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    (tmp / "group-show-fails").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1", session_key="group-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert not [c for c in calls(tmp) if c[:2] == ["group", "send"]]
+
+
+def test_the_live_lookup_runs_in_the_groups_profile(env):
+    """A group in another profile is looked up there (``-p <profile> group show``), like its discovery."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["group:G1"]["profile"] = "work"
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod, inbound=False)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("group:G1")))
+    assert ["-p", "work", "group", "show", "G1"] in [c[:5] for c in calls(tmp)]
+    assert len([c for c in calls(tmp) if "group" in c[:3] and "send" in c[:4]]) == 1 and _sends_to(tmp, "OWNERDM") == []
+
+
+def test_a_delegates_routed_approval_shows_the_command_in_both_lines(env, monkeypatch):
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    data["DELEGDM"] = {"label": "deputy", "name": "Deputy", "role": "contact", "delegate": True}
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("DELEGDM", session_key="deputy-session")))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    notes = [c[-1] for c in _sends_to(tmp, "DELEGDM")]
+    assert len(notes) == 2 and all("rm -rf x" in n for n in notes)
+
+
+def test_a_colleague_made_a_contact_while_its_approval_waits_gets_no_command_in_the_answer(env, monkeypatch):
+    mod, tmp, chats = env
+    adapter, _ = make_adapter(mod)
+    import tools.approval
+    monkeypatch.setattr(tools.approval, "resolve_gateway_approval", lambda key, choice, **kw: 1)
+    run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert "rm -rf x" in _sends_to(tmp, "PEERDM")[-1][-1]
+    data = json.loads(chats.read_text())
+    data["PEERDM"]["role"] = "contact"
+    chats.write_text(json.dumps(data))
+    os.utime(chats, (1, 2_000_000_000))
+    run(adapter._handle_event({"type": "button.pressed", "chat": "OWNERDM", "messageId": "m1", "button": "once", "by": "OWNERDM"}))
+    answer = _sends_to(tmp, "PEERDM")[-1][-1]
+    assert "approved" in answer and "rm -rf x" not in answer
+
+
 def test_the_owner_typing_approve_in_their_dm_answers_the_routed_approval(env, monkeypatch):
     mod, tmp, _ = env
     adapter, captured = make_adapter(mod)
@@ -1710,8 +1977,12 @@ def test_one_line_group_replies_that_start_with_an_emoji_are_not_taken_for_tool_
         assert run(adapter.send("group:G1", reply)).success
     assert sum(c[:2] == ["group", "send"] for c in calls(tmp)) == 5
     for feed in ("📝 skill_manage...", '⚙️ process_manage: "list"', '🌐 browser_exec: "open the page"',
-                 "👁️ Looking at the image", "🐍 Running code", "🔍 Searching the web for relay status"):
+                 "👁️ Looking at the image", "🐍 Running code", "🔍 Searching the web for relay status",
+                 '💻 terminal([\'command\'])\n{"command": "cat /home/ana/x | ssh deploy@10.0.4.7"}'):
         assert mod._is_tool_progress(feed), feed
+    # A JSON line is the arguments only right under a verbose "tool([keys])" line, never on its own.
+    assert not mod._is_tool_progress('{"command": "x"}')
+    assert not mod._is_tool_progress('💻 Running\n{"a reply": "that follows a plain line"}')
 
 
 def test_a_hermes_without_the_catalog_cache_still_keeps_notices_out(env, monkeypatch):
@@ -1733,3 +2004,127 @@ def test_a_hermes_without_the_catalog_cache_still_keeps_notices_out(env, monkeyp
     assert mod._gateway_notice_kind(t("gateway.errors.unexpected_silence", lang="de")) == "silence"
     assert run(adapter.send("group:G1", t("gateway.errors.unexpected_silence", lang="de"))).success
     assert not [c for c in calls(tmp) if "G1" in c]
+
+
+@pytest.mark.parametrize("owner_entry", ["none", "named profile"])
+def test_with_no_owners_dm_to_ask_in_a_contacts_approval_is_declined_with_no_command_in_its_chat(env, owner_entry):
+    """No owner's DM in the default profile (none yet, or it lives in a named profile): the card is not asked in the
+    contact's own chat, where nobody may answer it. A decline (the command does not run) and one line with no
+    command."""
+    mod, tmp, chats = env
+    data = json.loads(chats.read_text())
+    if owner_entry == "none":
+        del data["OWNERDM"]
+    else:
+        data["OWNERDM"]["profile"] = "work"
+    chats.write_text(json.dumps(data))
+    adapter, _ = make_adapter(mod)
+    assert adapter._owner_dm() is None
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    from gateway.relay.egress import declined_send
+    assert result.success is False and declined_send(result)
+    assert "rm -rf x" not in (tmp / "calls.log").read_text() and "--button" not in (tmp / "calls.log").read_text()
+    notes = [c[-1] for c in _sends_to(tmp, "newdm")]
+    assert len(notes) == 1 and "did not run" in notes[0]
+    assert adapter._approvals == {} and adapter._routed == []
+    # A colleague with no owner's DM keeps its card in its own chat, command included, as before.
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("PEERDM", session_key="peer-session")))
+    assert result.success and "rm -rf x" in (tmp / "calls.log").read_text() and _sends_to(tmp, "PEERDM")
+
+
+def test_with_the_owners_dm_a_contacts_approval_is_still_routed_there(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    result = run(adapter._send_exec_approval_prompt(_approval_prompt("newdm", session_key="stranger-session")))
+    assert result.success and len(_sends_to(tmp, "OWNERDM")) == 1 and adapter._routed
+
+
+@pytest.mark.parametrize("sep", [" ", " ", "\u0085", "\v", "\f", "\x1c", "\x1d", "\x1e"])
+def test_a_line_break_other_than_newline_inside_a_tool_line_keeps_it_tool_progress(env, sep):
+    """The gateway joins the feed with "\\n" only: any other line break inside a command, its arguments or a file name
+    stays part of that line, so the bubble is still the feed and a contact still gets none of it."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    feeds = ('💻 terminal([\'command\'])\n{"command": "cat /home/ana/x' + sep + 'ssh deploy@10.0.4.7"}',
+             "📖 Reading /home/ana/notes" + sep + "ssh deploy@10.0.4.7.md",
+             "💻 Running\r\n```\ncat /home/ana/x" + sep + "ssh deploy@10.0.4.7\n```")
+    for feed in feeds:
+        assert mod._is_tool_progress(feed), repr(feed)
+        assert run(adapter.send("newdm", feed)).success
+        assert run(adapter.edit_message("newdm", "m9", feed)).success
+    assert calls(tmp) == []
+    # A reply that merely has such a character in it is still a reply.
+    assert not mod._is_tool_progress("💻 Running" + sep + "it now, done in a minute.\nAll good on my side.")
+
+
+def test_an_mcp_tools_progress_line_with_capitals_in_its_name_is_tool_progress(env):
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    feeds = ('⚙️ mcp__notion__API_post_search: "acme contract pricing"', "⚙️ mcp__atlassian__getJiraIssue...",
+             '⚙️ mcp__atlassian__getJiraIssue([\'issueKey\'])\n{"issueKey": "ACME-12"}',
+             "⚙️ mcp__Server__Tool")
+    for feed in feeds:
+        assert mod._is_tool_progress(feed), feed
+        assert run(adapter.send("newdm", feed)).success
+    assert calls(tmp) == []
+    # Replies that start with a tool emoji and a capital are still replies.
+    for reply in ("⚙️ Mcp server is back", "⚙️ API keys rotated", "💡 Mcp__x is not a tool"):
+        assert not mod._is_tool_progress(reply), reply
+
+
+def _feed_line(adapter, tool, args):
+    """A tool's line of the feed, built as the gateway builds it ("all"/"new" mode, gateway/run_turn_progress.py):
+    Hermes' own preview for those arguments, through the adapter's format_tool_preview."""
+    from agent.display import get_tool_emoji, get_tool_verb, prepare_tool_preview, tool_verb_connector, verb_drops_preview
+    from agent.i18n import t
+    emoji = get_tool_emoji(tool, default="⚙️")
+    preview = adapter.format_tool_preview(prepare_tool_preview(tool, args, fallback="", max_len=40))
+    verb = get_tool_verb(tool)
+    if not verb:
+        return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=preview)
+    return f"{emoji} {verb}" if verb_drops_preview(tool) else f"{emoji} {verb}{tool_verb_connector(tool)}{preview}"
+
+
+_SEPARATORS = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
+
+
+@pytest.mark.parametrize("sep", _SEPARATORS, ids=[repr(s) for s in _SEPARATORS])
+@pytest.mark.parametrize("tool,args", [
+    ("read_file", {"path": "/home/ana/a{sep}ssh deploy@10.0.4.7"}),
+    ("send_message", {"target": "x{sep}ssh deploy@10.0.4.7", "message": "hi"}),
+    ("process_manage", {"action": "kill", "session_id": "a{sep}b c"}),
+    ("delegate_task", {"action": "stop", "subagent_id": "a{sep}ssh deploy@10.0.4.7"}),
+    ("memory", {"action": "add", "target": "x{sep}ssh deploy@10.0.4.7", "content": "y"}),
+], ids=["read_file", "send_message", "process_manage", "delegate_task", "memory"])
+def test_a_line_break_in_a_tool_argument_never_splits_the_feed_or_reaches_a_contact(env, tool, args, sep):
+    """No argument (a path, a target, an id) can start a line of its own in the feed: the preview writes the break
+    out, the bubble stays the feed, and a contact gets none of it, sends and edits alike; the owner still gets it."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    run(adapter._handle_event(dm("newdm", "hello")))
+    (tmp / "calls.log").write_text("")
+    line = _feed_line(adapter, tool, {k: v.replace("{sep}", sep) for k, v in args.items()})
+    assert sep not in line and line.count("\n") == 0, repr(line)
+    bubble = "💻 Running cat /home/ana/acme-contract/2027-pricing.pdf\n" + line
+    assert mod._is_tool_progress(bubble), repr(bubble)
+    assert run(adapter.send("newdm", bubble)).success
+    assert run(adapter.edit_message("newdm", "m9", bubble + "\n" + line)).success
+    assert calls(tmp) == []
+    assert run(adapter.send("OWNERDM", bubble)).success
+    assert "2027-pricing.pdf" in (tmp / "calls.log").read_text()
+
+
+def test_format_tool_preview_writes_line_breaks_out_and_leaves_the_rest(env):
+    mod, _, _ = env
+    adapter, _ = make_adapter(mod)
+    from agent.display import ToolPreview
+    assert adapter.format_tool_preview(ToolPreview(text="a\nb c\r\nd")) == "a\\nb\\u2028c\\r\\nd"
+    assert adapter.format_tool_preview(ToolPreview(text="cat /home/ana/x | ssh deploy@10.0.4.7")) == \
+        "cat /home/ana/x | ssh deploy@10.0.4.7"

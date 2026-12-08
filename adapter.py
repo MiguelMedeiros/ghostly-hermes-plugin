@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 3500
 SEND_TIMEOUT_SECONDS = 90
+GROUP_SHOW_TIMEOUT_SECONDS = 15
 FILE_SAVE_TIMEOUT_SECONDS = 180
 MEDIA_MAX_AGE_DAYS = 7.0
 MEDIA_PRUNE_INTERVAL_SECONDS = 6 * 3600
@@ -332,7 +333,14 @@ def _tool_progress_words() -> tuple:
     return frozenset(emoji), tuple(sorted(verbs, key=len, reverse=True)), frozenset(names)
 
 
-_TOOL_NAME_LINE = re.compile(r'[a-z][a-z0-9_]*(?:: "|\.\.\.|\u2026|\(|$)')
+# Every character str.splitlines() breaks on, written out instead: a tool preview stays on its one line of the feed.
+_PREVIEW_LINE_BREAKS = str.maketrans({c: c.encode("unicode_escape").decode("ascii")
+                                      for c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"})
+
+
+# A tool's name: snake_case, or an MCP tool's "mcp__<server>__<tool>", which keeps the server's and tool's case.
+_TOOL_NAME = r"(?:mcp__[A-Za-z0-9_]+|[a-z][a-z0-9_]*)"
+_TOOL_NAME_LINE = re.compile(_TOOL_NAME + r'(?:: "|\.\.\.|\u2026|\(|$)')
 
 
 def _is_tool_line(rest: str, verbs: tuple, names: frozenset) -> bool:
@@ -342,7 +350,7 @@ def _is_tool_line(rest: str, verbs: tuple, names: frozenset) -> bool:
     if any(rest == verb or rest.startswith(verb + " ") or rest.startswith(verb + "\"") for verb in verbs):
         return True
     if _TOOL_NAME_LINE.match(rest):
-        name = re.match(r"[a-z0-9_]*", rest).group(0)
+        name = re.match(r"mcp__[A-Za-z0-9_]*|[a-z0-9_]*", rest).group(0)
         # A registered tool, or a snake_case name the registry did not list (a plugin's or an MCP server's tool).
         return name in names or "_" in name or rest != name
     return False
@@ -352,13 +360,21 @@ def _is_tool_progress(content: str) -> bool:
     """The gateway's tool-progress bubble (display.tool_progress): every line is "<tool emoji> <verb or tool>…", or a
     fenced command block under such a line. Config can only turn it off per platform, so groups drop it here. A line
     whose words are not a progress verb or a tool name is a reply, so the message goes out."""
-    lines = [line.strip() for line in (content or "").splitlines() if line.strip()]
+    # The gateway joins the feed's lines with "\n" only; splitlines() would also break on U+2028, U+0085, \v, ...
+    # inside a line, and the piece after it would read as a reply.
+    lines = [line.strip() for line in (content or "").split("\n") if line.strip()]
     if not lines:
         return False
     emoji, verbs, names = _tool_progress_words()
     in_fence = False
     saw_tool_line = False
+    args_next = False
     for line in lines:
+        if args_next and line.startswith("{"):
+            # display.tool_progress: verbose puts the call's arguments, as one JSON line, under "tool([keys])".
+            args_next = False
+            continue
+        args_next = False
         if line.startswith("```"):
             if not saw_tool_line:
                 return False
@@ -371,15 +387,24 @@ def _is_tool_progress(content: str) -> bool:
         if head not in emoji or not rest or not _is_tool_line(rest, verbs, names):
             return False
         saw_tool_line = True
+        args_next = bool(re.fullmatch(_TOOL_NAME + r"\(\[.*\]\)", rest))
     return saw_tool_line and not in_fence
+
+
+def _may_see_commands(chat: Dict[str, Any]) -> bool:
+    """Whether a chat may see the agent's commands and tool previews (the tool feed, an approval's command): the
+    owner's DM, a colleague agent's or a delegate's. A contact (chats added on their own too), a group or a chat with
+    no entry never does."""
+    role = chat.get("role", "contact")
+    return role != "group" and (role in ("owner", *PEER_ROLES) or bool(chat.get("delegate")))
 
 
 def _outbound_for_notice(chat: Dict[str, Any], content: str) -> Optional[str]:
     """Never post a gateway notice (silence warning, internal/tool error) into a Ghostly chat: groups, peers and
     contacts get nothing; the owner's DM gets a short line instead. Returns the text to send ("" = drop), or None when
     ``content`` is a normal reply."""
-    if chat.get("role") == "group" and _is_tool_progress(content):
-        return ""  # a group gets the short status lines only, never the tool feed
+    if not _may_see_commands(chat) and _is_tool_progress(content):
+        return ""  # groups and contacts get the short status lines only, never the tool feed
     kind = _gateway_notice_kind(content)
     if kind is None:
         return None
@@ -676,8 +701,8 @@ class GhostlyAdapter(BasePlatformAdapter):
         self._seen_skipped = 0
         # (chat id, question message id) -> session key of an exec approval waiting on its buttons.
         self._approvals: Dict[tuple, str] = {}
-        # Approvals asked in a colleague's DM and shown in the owner's instead (oldest first):
-        # {"owner": chat, "message": card id, "session": key, "origin": colleague chat, "command": short text}.
+        # Approvals asked in a colleague's DM (or an ownerless group) and shown in the owner's instead (oldest first):
+        # {"owner": chat, "message": card id, "session": key, "origin": asking chat, "command": short text}.
         self._routed: List[Dict[str, str]] = []
         # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it (until a reply
         # or a file goes out below it).
@@ -1237,7 +1262,7 @@ class GhostlyAdapter(BasePlatformAdapter):
         if _cli_error(args, code, payload, err):
             logger.warning("[ghostly] approval buttons not closed: %s", _cli_error(args, code, payload, err))
 
-    # ---- approvals asked in a colleague's chat go to the owner's DM --------------------------------
+    # ---- approvals asked in a colleague's chat or an ownerless group go to the owner's DM ----------
 
     def _owner_dm(self) -> Optional[str]:
         """The owner's DM in the default profile: the home channel's entry when it is an owner chat, else the first."""
@@ -1250,12 +1275,32 @@ class GhostlyAdapter(BasePlatformAdapter):
                 return cid
         return owners[0] if owners else None
 
-    def _routes_to_owner(self, chat_id: str) -> Optional[str]:
-        """Where an approval asked in ``chat_id`` is shown: the owner's DM for any non-owner DM, else nowhere else."""
+    async def _group_has_owner(self, chat_id: str) -> bool:
+        """The owner is a member of the group right now: ``group show`` (in the group's profile) lists a key marked
+        owner in chats.json or listed in owner_keys.txt, other than mine. Not the members saved at discovery: an admin
+        may have removed the owner since. A failed lookup counts as no owner."""
+        args = _pargs(chat_id) + ["group", "show", chat_id[len(GROUP_PREFIX):]]
+        try:
+            code, info, err = await _cli(args, timeout=GROUP_SHOW_TIMEOUT_SECONDS)
+        except Exception as exc:  # the CLI could not even start: fail closed
+            code, info, err = 1, {"error": repr(exc)}, ""
+        if code != 0 or not info.get("id"):
+            logger.warning("[ghostly] members of %s not looked up (%s): counted as no owner", chat_id,
+                           _cli_error(args, code, info, err) or "no group id")
+            return False
+        owners = self._owner_keys()
+        return any(isinstance(m, dict) and m.get("key") in owners and not m.get("me") for m in info.get("members") or [])
+
+    async def _asked_in_place(self, chat_id: str) -> bool:
+        """An approval asked in ``chat_id`` is shown there: the owner's DM, or a group the owner is a member of now."""
         if chat_id.startswith(GROUP_PREFIX):
-            return None
-        chat = self.chats.get(chat_id) or {}
-        if chat.get("role") == "owner":
+            return await self._group_has_owner(chat_id)
+        return (self.chats.get(chat_id) or {}).get("role") == "owner"
+
+    def _routes_to_owner(self, chat_id: str, in_place: bool) -> Optional[str]:
+        """Where an approval asked in ``chat_id`` is shown: the owner's DM for any non-owner DM and for a group with no
+        owner among its members, else nowhere else."""
+        if in_place:
             return None
         owner = self._owner_dm()
         return owner if owner and owner != chat_id else None
@@ -1269,8 +1314,10 @@ class GhostlyAdapter(BasePlatformAdapter):
     async def _tell_origin(self, routed: Dict[str, str], choice: str) -> None:
         said = {"once": "approved (once)", "session": "approved (session)", "always": "approved (always)",
                 "deny": "denied"}.get(choice, choice)
-        await _send_text(routed["origin"], f"🔐 {self.owner_name[:1].upper()}{self.owner_name[1:]} {said}: "
-                                           f"{routed['command']}")
+        self._load_chats()  # the chat's role may have changed while the approval waited
+        shown = routed["command"] and _may_see_commands(self.chats.get(routed["origin"]) or {})
+        command = f": {routed['command']}" if shown else "."
+        await _send_text(routed["origin"], f"🔐 {self.owner_name[:1].upper()}{self.owner_name[1:]} {said}{command}")
 
     async def _answer_routed_command(self, chat_id: str, text: str) -> bool:
         """``/approve [session|always|all]`` or ``/deny [all] [reason]`` typed in the owner's DM answers the oldest
@@ -1321,12 +1368,29 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     async def _send_exec_approval_prompt(self, prompt) -> SendResult:
         """The approval as a question with Ghostly buttons (once/session/always/deny); a tap comes back as a press.
-        Asked in a colleague's DM (not the owner's), the card goes to the owner's DM, where only the owner answers,
-        and the colleague gets one line saying so."""
+        Asked in a colleague's DM (not the owner's) or in a group the owner is not a member of, the card goes to the
+        owner's DM, where only the owner answers, and the asking chat gets one line saying so."""
         self._load_chats()
         origin = prompt.chat_id
-        owner = self._routes_to_owner(origin)
+        in_place = await self._asked_in_place(origin)      # one live lookup of a group's members per approval
+        owner = self._routes_to_owner(origin, in_place)
+        if not owner and origin.startswith(GROUP_PREFIX) and not in_place:
+            # Nobody in that group may answer it and there is no owner's DM to ask in: a decline, so no text prompt
+            # follows in the group and the command does not run.
+            logger.warning("[ghostly] approval asked in %s declined: no owner in the group and no owner's chat", origin)
+            error = "no owner's chat to ask in"
+            return SendResult(success=False, error=error,
+                              raw_response={"success": False, "code": "egress_declined", "error": error})
         card_chat = owner or origin
+        if not owner and not origin.startswith(GROUP_PREFIX) and not _may_see_commands(self.chats.get(origin) or {}):
+            # No owner's DM takes the card: asked here, the chat would see the command and could not answer it. A
+            # decline, so no text prompt follows and the command does not run.
+            logger.warning("[ghostly] approval asked in %s declined: no owner's chat to ask in", origin[:12])
+            await _send_text(origin, f"⏳ This needs {self.owner_name}'s approval, which could not be asked: "
+                                     f"it did not run.")
+            error = "no owner's chat to ask in"
+            return SendResult(success=False, error=error,
+                              raw_response={"success": False, "code": "egress_declined", "error": error})
         args = _send_args(card_chat)
         for label, choice, style in prompt.actions:
             args += ["--button", f"{choice}:{label}"]
@@ -1336,10 +1400,18 @@ class GhostlyAdapter(BasePlatformAdapter):
         text = prompt.text.strip() + "\n\nTap a button (or reply /approve or /deny)."
         if owner:
             who = (self.chats.get(origin) or {}).get("name") or (self.chats.get(origin) or {}).get("label") or origin[:8]
-            text = f"🔐 Approval request from the chat with {who}:\n\n{text}"
+            where = who if origin.startswith(GROUP_PREFIX) else f"the chat with {who}"
+            text = f"🔐 Approval request from {where}:\n\n{text}"
         code, payload, err = await _cli(args, stdin=text)
         error = _cli_error(args, code, payload, err)
+        # Only a colleague (or a delegate) sees the command; a contact, auto-added strangers included, never does.
+        shown = _may_see_commands(self.chats.get(origin) or {})
         if error:
+            if owner and not shown:
+                # A plain failure makes the gateway post its text prompt, command included, in the asking chat; a
+                # decline sends nothing more there and the command does not run.
+                return SendResult(success=False, error=error,
+                                  raw_response={"success": False, "code": "egress_declined", "error": error})
             return SendResult(success=False, error=error)
         self._forget_status(card_chat)
         message_id = str(payload.get("messageId") or payload.get("id") or "")
@@ -1347,12 +1419,17 @@ class GhostlyAdapter(BasePlatformAdapter):
             self._approvals[(card_chat, message_id)] = prompt.session_key
         if not owner:
             return SendResult(success=True, message_id=message_id or None)
-        command = " ".join(str(prompt.command or "").split())
-        command = command if len(command) <= 160 else command[:157] + "…"
+        command = ""
+        if shown:
+            command = " ".join(str(prompt.command or "").split())
+            command = command if len(command) <= 160 else command[:157] + "…"
         if message_id:
             self._routed.append({"owner": owner, "message": message_id, "session": prompt.session_key,
                                  "origin": origin, "command": command})
-        await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
+        if command:
+            await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
+        else:
+            await _send_text(origin, f"⏳ Waiting for {self.owner_name}'s approval.")
         # No message id back: the card is not in this chat, so a timeout notice is posted here, not edited in.
         return SendResult(success=True)
 
@@ -1432,10 +1509,23 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     # ---- outbound --------------------------------------------------------------------------------
 
+    def format_tool_preview(self, preview) -> str:
+        """Every compact tool preview of the feed (a path, a target, an id, a query) passes here: a line break in it
+        is written out (``\\n``, ``\\u2028``), so no argument can start a line of its own, which would read as a
+        reply and take the whole bubble into a chat that does not get the feed."""
+        return str(super().format_tool_preview(preview)).translate(_PREVIEW_LINE_BREAKS)
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         self._load_chats()  # a stat when unchanged: an entry added since picks the chat's profile and role
         chat = self.chats.get(chat_id) or {"role": "group" if chat_id.startswith(GROUP_PREFIX) else "contact"}
+        if ((metadata or {}).get("is_approval_prompt") and not _may_see_commands(chat)
+                and not (chat_id.startswith(GROUP_PREFIX) and await self._asked_in_place(chat_id))):
+            # The gateway's text prompt, when a card could not go out, carries the command. (A group the owner is a
+            # member of still has its approvals asked there, card or text; its members are looked up again here, as
+            # this only follows a card that failed.)
+            logger.info("[ghostly] approval text kept out of %s", chat_id)
+            return SendResult(success=True)
         replacement = _outbound_for_notice(chat, content)
         if replacement is not None:
             # The policy working, not a fault: INFO keeps errors.log for failures, and one line of the notice is enough.
