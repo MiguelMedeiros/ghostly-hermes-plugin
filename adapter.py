@@ -46,7 +46,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret, send_error
@@ -72,6 +72,10 @@ SEEN_REACTS_AT_ONCE = 2
 SEEN_REACTS_QUEUED = 16
 # While the daemon is down each failed listen is one cheap CLI spawn; a low cap reads the first message after it is back soon.
 RETRY_INITIAL, RETRY_MAX = 2.0, 15.0
+# A listen up this long is working: after a logged failure that is said once, and its end is news again.
+LISTEN_SETTLED = 60.0
+# A listen failure that never clears is said again this often (with its count), so a rotated log still shows it.
+FAILURE_REPEAT = 3600.0
 # How often chats.json is checked for a change (a stat) while inbound is on: a chat in a new profile is listened to then.
 CHATS_CHECK_SECONDS = 5.0
 SECRET_GUARD_EXIT = 5
@@ -932,9 +936,10 @@ class GhostlyAdapter(BasePlatformAdapter):
         tmp.write_text(f"{seq}\n{above}" if above else str(seq))
         tmp.replace(path)
 
-    async def _status_seq(self, profile: Optional[str] = None) -> Optional[int]:
-        """The profile's current ``events.lastSeq`` from ``ghostly status``; None (and a warning) when it cannot tell,
-        e.g. "Profile default is in use" while the daemon starts, a timeout, or an answer without ``events``."""
+    async def _status_seq(self, profile: Optional[str], say: Callable[[int, str], None]) -> Optional[int]:
+        """The profile's current ``events.lastSeq`` from ``ghostly status``; None (and a warning through ``say``, the
+        listen loop's: said once while it lasts) when it cannot tell, e.g. "Profile default is in use" while the daemon
+        starts, a timeout, or an answer without ``events``."""
         code, status, err = await _cli((["-p", profile] if profile else []) + ["status"])
         if code == 0:
             try:
@@ -947,26 +952,37 @@ class GhostlyAdapter(BasePlatformAdapter):
         else:
             detail = err.strip().splitlines()[-1] if err.strip() else str(status.get("error") or "")
             reason = f"exit {code}" + (f": {detail[:200]}" if detail else "")
-        logger.warning("[ghostly] status%s could not give the current event seq (%s); not listening yet, retrying",
-                       f" ({profile})" if profile else "", reason)
+        say(logging.WARNING, f"[ghostly] status{f' ({profile})' if profile else ''} could not give the current event "
+            f"seq ({reason}); not listening yet, retrying")
         return None
 
     async def _listen_loop(self, profile: Optional[str] = None) -> None:
         """One ``ghostly listen`` stream: the default profile's, or ``profile``'s (``-p``) with its own cursor."""
         delay = RETRY_INITIAL
         pargs = ["-p", profile] if profile else []
-        said = None  # the failure logged last: the same one again (every RETRY_MAX while it lasts) goes to DEBUG
+        # The failure logged last: the same one again (every RETRY_MAX while it lasts) goes to DEBUG, and out loud
+        # once every FAILURE_REPEAT with how many times it happened.
+        said, said_at, times = None, 0.0, 0
+        where = f" ({profile})" if profile else ""
 
         def say(level: int, text: str, error: Optional[BaseException] = None) -> None:
-            nonlocal said
-            repeated = text == said
-            logger.log(logging.DEBUG if repeated else level, text, exc_info=None if repeated else error)
-            said = text
+            nonlocal said, said_at, times
+            now = time.monotonic()
+            times = times + 1 if text == said else 1
+            if text == said and now - said_at < FAILURE_REPEAT:
+                logger.debug(text)
+                return
+            said, said_at = text, now
+            logger.log(level, text + (f" (still, {times} times in a row)" if times > 1 else ""), exc_info=error)
+
+        def settled(proc: asyncio.subprocess.Process, since: int) -> None:
+            if proc.returncode is None:
+                logger.info("[ghostly] listening%s again since %s", where, since)
 
         while self._running:
             since = self._read_cursor(profile)
             if since is None:  # first start: from now, never replay the whole history
-                since = await self._status_seq(profile)
+                since = await self._status_seq(profile, say)
                 if since is None:  # no guessed cursor: wait for the daemon rather than replay the journal from 0
                     await asyncio.sleep(min(delay + random.uniform(0, delay / 2), RETRY_MAX))
                     delay = min(delay * 2, RETRY_MAX)
@@ -983,7 +999,7 @@ class GhostlyAdapter(BasePlatformAdapter):
                 delay = min(delay * 2, RETRY_MAX)
                 continue
             started = time.monotonic()
-            reason = None
+            reason = back = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     binary, *pargs, "listen", "--type", "message.received", "--type", "group.message",
@@ -995,10 +1011,12 @@ class GhostlyAdapter(BasePlatformAdapter):
                     self._profile_procs[profile] = proc
                 else:
                     self._listen_proc = proc
-                # A retry of a listen that keeps failing says nothing new: only the first start and one after a
-                # listen that lasted are worth an INFO line.
-                logger.log(logging.DEBUG if said else logging.INFO, "[ghostly] listening%s since %s",
-                           f" ({profile})" if profile else "", since)
+                # A retry of a listen that keeps failing says nothing new: only the first start is worth an INFO line
+                # here. After a logged failure (an outage, the end of a listen that lasted) one says it works again
+                # once it has stayed up LISTEN_SETTLED, so the log never ends on a failure while it is listening.
+                logger.log(logging.DEBUG if said else logging.INFO, "[ghostly] listening%s since %s", where, since)
+                if said:
+                    back = asyncio.get_running_loop().call_later(LISTEN_SETTLED, settled, proc, since)
                 assert proc.stdout
                 async for raw in proc.stdout:
                     try:
@@ -1034,7 +1052,9 @@ class GhostlyAdapter(BasePlatformAdapter):
             finally:
                 if reason and not reason.done():
                     reason.cancel()
-            if time.monotonic() - started > 60:  # it was listening: its end is news even if it ended alike before
+                if back:
+                    back.cancel()
+            if time.monotonic() - started > LISTEN_SETTLED:  # it was listening: its end is news even if alike before
                 delay, said = RETRY_INITIAL, None
             say(*failure)
             await asyncio.sleep(min(delay + random.uniform(0, delay / 2), RETRY_MAX))
