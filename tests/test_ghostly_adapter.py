@@ -836,30 +836,151 @@ def test_first_listen_starts_at_the_current_seq_and_advances_the_cursor(env):
     assert adapter._read_cursor() == 42 and captured[0].text == "new"
 
 
-def test_a_failing_listen_logs_the_clis_reason_and_retries_at_most_every_retry_max(env, monkeypatch, caplog):
-    """While the daemon is down every ``listen`` fails: the log says why, and the retries stay frequent enough that the
-    owner's first message after the daemon is back is read within RETRY_MAX, not a minute and a half later."""
-    import logging
-    mod, tmp, _ = env
-    (tmp / "listen-error").write_text("starting\ndaemon: socket closed (ECONNREFUSED)\n\n")
-    adapter, _ = make_adapter(mod)
+def _retry_rounds(mod, adapter, monkeypatch, rounds=10, after_wait=None):
+    """Run ``_listen_loop`` for ``rounds`` retries without waiting them out -> the waits it asked for.
+    ``after_wait(n)`` runs after the n-th wait, inside the same loop (a binary put back, a daemon up again)."""
     adapter._running = True
     monkeypatch.setattr(mod.random, "uniform", lambda a, b: b)      # the worst jitter every time
     real_sleep, waits = asyncio.sleep, []
 
     async def fake_sleep(seconds, *args):
         waits.append(seconds)
-        if len(waits) >= 10:  # a long outage
+        if len(waits) >= rounds:  # a long outage
             adapter._running = False
+        if after_wait:
+            after_wait(len(waits))
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    run(asyncio.wait_for(adapter._listen_loop(), 30))
+    return waits
+
+
+def test_a_failing_listen_says_the_clis_reason_once_and_retries_at_most_every_retry_max(env, monkeypatch, caplog):
+    """While the daemon is down every ``listen`` fails: the log says why once (not the same two lines every
+    RETRY_MAX for hours), and the retries stay frequent enough that the owner's first message after the daemon is
+    back is read within RETRY_MAX, not a minute and a half later."""
+    import logging
+    mod, tmp, _ = env
+    (tmp / "listen-error").write_text("starting\ndaemon: socket closed (ECONNREFUSED)\n\n")
+    adapter, _ = make_adapter(mod)
     with caplog.at_level(logging.INFO):
-        run(asyncio.wait_for(adapter._listen_loop(), 30))
-    exits = [r.getMessage() for r in caplog.records if "listen exited" in r.getMessage()]
-    assert len(exits) == 10
-    assert all(m == "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)" for m in exits)
+        waits = _retry_rounds(mod, adapter, monkeypatch)
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO and "[ghostly] listen" in r.getMessage()]
+    assert lines == ["[ghostly] listening since 41", "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)"]
+    assert sum(c[0] == "listen" for c in calls(tmp)) == 10
     assert waits[0] < mod.RETRY_MAX and max(waits) == mod.RETRY_MAX <= 15
+
+
+def test_a_listen_whose_cli_is_gone_says_so_once_without_a_traceback_and_listens_once_it_is_back(env, monkeypatch,
+                                                                                                    caplog):
+    """An npm/nvm upgrade that moves the binary GHOSTLY_BIN names after connect: one WARNING that the CLI is not
+    found, no TypeError traceback every RETRY_MAX, and the same running loop listens again once the binary is back."""
+    import logging
+    mod, tmp, _ = env
+    real_bin = os.environ["GHOSTLY_BIN"]
+    adapter, _ = make_adapter(mod)
+    adapter._write_cursor(41)
+    (tmp / "listen-error").write_text("daemon: socket closed (ECONNREFUSED)\n")
+    monkeypatch.setenv("GHOSTLY_BIN", str(tmp / "gone" / "ghostly"))
+
+    def put_back(n):
+        if n == 3:                                                   # the upgrade put it back
+            os.environ["GHOSTLY_BIN"] = real_bin
+
+    with caplog.at_level(logging.INFO):
+        waits = _retry_rounds(mod, adapter, monkeypatch, rounds=5, after_wait=put_back)
+    problems = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.getMessage() for r in problems] == [
+        f"[ghostly] ghostly CLI not found (tried GHOSTLY_BIN={tmp / 'gone' / 'ghostly'}); listening again once it is back",
+        "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)"]
+    assert not any(r.exc_info for r in caplog.records)
+    assert max(waits) == mod.RETRY_MAX
+    listens = [c for c in calls(tmp) if c[0] == "listen"]
+    assert len(listens) == 2 and all(c[c.index("--since") + 1] == "41" for c in listens)
+
+
+def _adapter_clock(mod, monkeypatch, step):
+    """The adapter's ``time.monotonic`` moves ``step`` seconds per call; the event loop's clock is left alone
+    (``mod.time`` is the global ``time`` module, so only the adapter's name for it is replaced)."""
+    import types
+    now = [0.0]
+
+    def monotonic():
+        now[0] += step
+        return now[0]
+
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time)
+                                                              if not k.startswith("_")} | {"monotonic": monotonic}))
+
+
+def test_the_end_of_a_listen_that_lasted_is_said_even_when_it_ended_alike_before(env, monkeypatch, caplog):
+    """Each listen here lasts over LISTEN_SETTLED by the adapter's clock (a daemon restarted every few hours): every
+    exit is news, not a repeat of the last one."""
+    mod, tmp, _ = env
+    (tmp / "listen-error").write_text("daemon: socket closed (ECONNREFUSED)\n")
+    adapter, _ = make_adapter(mod)
+    adapter._write_cursor(41)
+    _adapter_clock(mod, monkeypatch, mod.LISTEN_SETTLED + 1)
+    with caplog.at_level(logging.INFO):
+        _retry_rounds(mod, adapter, monkeypatch, rounds=5)
+    exits = [r for r in caplog.records if "listen exited" in r.getMessage()]
+    assert [r.levelno for r in exits] == [logging.WARNING] * 5
+
+
+def test_a_failure_that_never_clears_is_said_again_every_failure_repeat_with_its_count(env, monkeypatch, caplog):
+    """A CLI that never comes back: once at start, then once every FAILURE_REPEAT, so a rotated gateway log still
+    shows that inbound is off."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    adapter._write_cursor(41)
+    monkeypatch.setenv("GHOSTLY_BIN", str(tmp / "gone" / "ghostly"))
+    _adapter_clock(mod, monkeypatch, mod.FAILURE_REPEAT / 6 + 1)     # one say per round: out loud every 7th round
+    with caplog.at_level(logging.INFO):
+        _retry_rounds(mod, adapter, monkeypatch, rounds=13)
+    gone = f"[ghostly] ghostly CLI not found (tried GHOSTLY_BIN={tmp / 'gone' / 'ghostly'}); listening again once it is back"
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        gone, gone + " (still, 7 times in a row)", gone + " (still, 13 times in a row)"]
+
+
+@pytest.mark.parametrize("hold, settled", [(1, True), (0.05, False)])
+def test_a_listen_that_works_again_after_a_logged_failure_is_said_once_it_has_lasted(env, monkeypatch, caplog,
+                                                                                     hold, settled):
+    """After an outage the log must not end on the failure while the plugin is listening: a listen that stays up
+    LISTEN_SETTLED says so at INFO. A quick retry that fails again says nothing."""
+    mod, tmp, _ = env
+    fake = tmp / "ghostly"                         # `listen` stays up <tmp>/listen-hold seconds
+    fake.write_text(fake.read_text().replace(
+        '"listen "*) if', '"listen "*) [ -e "$dir/listen-hold" ] && sleep "$(cat "$dir/listen-hold")"; if'))
+    (tmp / "listen-error").write_text("daemon: socket closed (ECONNREFUSED)\n")
+    (tmp / "events.jsonl").write_text("")
+    monkeypatch.setattr(mod, "LISTEN_SETTLED", 0.3)
+    adapter, _ = make_adapter(mod)
+    adapter._write_cursor(41)
+
+    def daemon_back(n):
+        if n == 1:
+            (tmp / "listen-error").unlink()
+            (tmp / "listen-hold").write_text(str(hold))
+
+    with caplog.at_level(logging.INFO):
+        _retry_rounds(mod, adapter, monkeypatch, rounds=2, after_wait=daemon_back)
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO and "[ghostly] listen" in r.getMessage()]
+    assert lines == ["[ghostly] listening since 41", "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)"]\
+        + ["[ghostly] listening again since 41"] * settled + ["[ghostly] listen exited with 0"]
+
+
+def test_a_status_that_keeps_failing_on_a_first_start_is_said_once(env, monkeypatch, caplog):
+    """No cursor yet and the daemon down: the ``status`` warning is said once, not every RETRY_MAX."""
+    mod, tmp, _ = env
+    (tmp / "status-busy").write_text("")
+    adapter, _ = make_adapter(mod)
+    with caplog.at_level(logging.INFO):
+        _retry_rounds(mod, adapter, monkeypatch, rounds=5)
+    assert sum(c[0] == "status" for c in calls(tmp)) == 5
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        "[ghostly] status could not give the current event seq (exit 1: Profile default is in use); not listening yet, "
+        "retrying"]
 
 
 @pytest.mark.parametrize("trouble", ["status-busy", "status-no-events"])
