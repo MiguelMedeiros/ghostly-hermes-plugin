@@ -836,30 +836,64 @@ def test_first_listen_starts_at_the_current_seq_and_advances_the_cursor(env):
     assert adapter._read_cursor() == 42 and captured[0].text == "new"
 
 
-def test_a_failing_listen_logs_the_clis_reason_and_retries_at_most_every_retry_max(env, monkeypatch, caplog):
-    """While the daemon is down every ``listen`` fails: the log says why, and the retries stay frequent enough that the
-    owner's first message after the daemon is back is read within RETRY_MAX, not a minute and a half later."""
-    import logging
-    mod, tmp, _ = env
-    (tmp / "listen-error").write_text("starting\ndaemon: socket closed (ECONNREFUSED)\n\n")
-    adapter, _ = make_adapter(mod)
+def _retry_rounds(mod, adapter, monkeypatch, rounds=10):
+    """Run ``_listen_loop`` for ``rounds`` retries without waiting them out -> the waits it asked for."""
     adapter._running = True
     monkeypatch.setattr(mod.random, "uniform", lambda a, b: b)      # the worst jitter every time
     real_sleep, waits = asyncio.sleep, []
 
     async def fake_sleep(seconds, *args):
         waits.append(seconds)
-        if len(waits) >= 10:  # a long outage
+        if len(waits) >= rounds:  # a long outage
             adapter._running = False
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    run(asyncio.wait_for(adapter._listen_loop(), 30))
+    return waits
+
+
+def test_a_failing_listen_says_the_clis_reason_once_and_retries_at_most_every_retry_max(env, monkeypatch, caplog):
+    """While the daemon is down every ``listen`` fails: the log says why once (not the same two lines every
+    RETRY_MAX for hours), and the retries stay frequent enough that the owner's first message after the daemon is
+    back is read within RETRY_MAX, not a minute and a half later."""
+    import logging
+    mod, tmp, _ = env
+    (tmp / "listen-error").write_text("starting\ndaemon: socket closed (ECONNREFUSED)\n\n")
+    adapter, _ = make_adapter(mod)
     with caplog.at_level(logging.INFO):
-        run(asyncio.wait_for(adapter._listen_loop(), 30))
-    exits = [r.getMessage() for r in caplog.records if "listen exited" in r.getMessage()]
-    assert len(exits) == 10
-    assert all(m == "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)" for m in exits)
+        waits = _retry_rounds(mod, adapter, monkeypatch)
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO and "[ghostly] listen" in r.getMessage()]
+    assert lines == ["[ghostly] listening since 41", "[ghostly] listen exited with 1: daemon: socket closed (ECONNREFUSED)"]
+    assert sum(c[0] == "listen" for c in calls(tmp)) == 10
     assert waits[0] < mod.RETRY_MAX and max(waits) == mod.RETRY_MAX <= 15
+
+
+def test_a_listen_whose_cli_is_gone_says_so_once_without_a_traceback_and_listens_once_it_is_back(env, monkeypatch,
+                                                                                                    caplog):
+    """An npm/nvm upgrade that moves the binary GHOSTLY_BIN names after connect: one WARNING that the CLI is not
+    found, no TypeError traceback every RETRY_MAX, and ``listen`` starts again once the binary is back."""
+    import logging
+    mod, tmp, _ = env
+    real_bin = os.environ["GHOSTLY_BIN"]
+    adapter, _ = make_adapter(mod)
+    adapter._write_cursor(41)
+    monkeypatch.setenv("GHOSTLY_BIN", str(tmp / "gone" / "ghostly"))
+    with caplog.at_level(logging.INFO):
+        waits = _retry_rounds(mod, adapter, monkeypatch)
+    problems = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.getMessage() for r in problems] == [
+        f"[ghostly] ghostly CLI not found (tried GHOSTLY_BIN={tmp / 'gone' / 'ghostly'}); listening again once it is back"]
+    assert not any(r.exc_info for r in caplog.records)
+    assert max(waits) == mod.RETRY_MAX
+    caplog.clear()
+    monkeypatch.setenv("GHOSTLY_BIN", real_bin)                      # the upgrade put it back
+    (tmp / "listen-error").write_text("daemon: socket closed (ECONNREFUSED)\n")
+    with caplog.at_level(logging.INFO):
+        _retry_rounds(mod, adapter, monkeypatch, rounds=1)
+    listen = next(c for c in calls(tmp) if c[0] == "listen")
+    assert listen[listen.index("--since") + 1] == "41"
+    assert "listen exited with 1: daemon: socket closed (ECONNREFUSED)" in caplog.text
 
 
 @pytest.mark.parametrize("trouble", ["status-busy", "status-no-events"])

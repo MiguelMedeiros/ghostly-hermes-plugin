@@ -426,6 +426,10 @@ def _has_file(event: dict) -> bool:
     return isinstance(f, dict) and bool(f.get("id"))
 
 
+def _bin_tried() -> str:
+    return f"GHOSTLY_BIN={_configured_bin()}" if _configured_bin() else "ghostly on PATH or ~/.local/bin/ghostly"
+
+
 def _ghostly_bin() -> Optional[str]:
     configured = _configured_bin()
     if configured:
@@ -846,8 +850,7 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
-            tried = f"GHOSTLY_BIN={_configured_bin()}" if _configured_bin() else "ghostly on PATH or ~/.local/bin/ghostly"
-            logger.warning("[ghostly] ghostly CLI not found (tried %s); delivery disabled", tried)
+            logger.warning("[ghostly] ghostly CLI not found (tried %s); delivery disabled", _bin_tried())
             return False
         self._load_chats()
         self._prune_media()
@@ -952,6 +955,14 @@ class GhostlyAdapter(BasePlatformAdapter):
         """One ``ghostly listen`` stream: the default profile's, or ``profile``'s (``-p``) with its own cursor."""
         delay = RETRY_INITIAL
         pargs = ["-p", profile] if profile else []
+        said = None  # the failure logged last: the same one again (every RETRY_MAX while it lasts) goes to DEBUG
+
+        def say(level: int, text: str, error: Optional[BaseException] = None) -> None:
+            nonlocal said
+            repeated = text == said
+            logger.log(logging.DEBUG if repeated else level, text, exc_info=None if repeated else error)
+            said = text
+
         while self._running:
             since = self._read_cursor(profile)
             if since is None:  # first start: from now, never replay the whole history
@@ -965,6 +976,12 @@ class GhostlyAdapter(BasePlatformAdapter):
             done = self._done.setdefault(profile, set())
             done.update(self._read_done(profile))
             binary = _ghostly_bin()
+            if not binary:  # moved or removed after connect (an npm/nvm upgrade): listen again once it is back
+                say(logging.WARNING, f"[ghostly] ghostly CLI not found (tried {_bin_tried()}); listening again once "
+                    "it is back")
+                await asyncio.sleep(min(delay + random.uniform(0, delay / 2), RETRY_MAX))
+                delay = min(delay * 2, RETRY_MAX)
+                continue
             started = time.monotonic()
             reason = None
             try:
@@ -978,7 +995,10 @@ class GhostlyAdapter(BasePlatformAdapter):
                     self._profile_procs[profile] = proc
                 else:
                     self._listen_proc = proc
-                logger.info("[ghostly] listening%s since %s", f" ({profile})" if profile else "", since)
+                # A retry of a listen that keeps failing says nothing new: only the first start and one after a
+                # listen that lasted are worth an INFO line.
+                logger.log(logging.DEBUG if said else logging.INFO, "[ghostly] listening%s since %s",
+                           f" ({profile})" if profile else "", since)
                 assert proc.stdout
                 async for raw in proc.stdout:
                     try:
@@ -1006,16 +1026,17 @@ class GhostlyAdapter(BasePlatformAdapter):
                 code = await proc.wait()
                 await asyncio.wait({reason}, timeout=2)  # a child it left behind may still hold the pipe open
                 why = reason.result() if reason.done() else ""
-                logger.warning("[ghostly] listen exited with %s%s", code, f": {why}" if why else "")
+                failure = (logging.WARNING, f"[ghostly] listen exited with {code}" + (f": {why}" if why else ""), None)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("[ghostly] listen stream failed")
+            except Exception as e:
+                failure = (logging.ERROR, f"[ghostly] listen stream failed: {e!r}", e)
             finally:
                 if reason and not reason.done():
                     reason.cancel()
-            if time.monotonic() - started > 60:
-                delay = RETRY_INITIAL
+            if time.monotonic() - started > 60:  # it was listening: its end is news even if it ended alike before
+                delay, said = RETRY_INITIAL, None
+            say(*failure)
             await asyncio.sleep(min(delay + random.uniform(0, delay / 2), RETRY_MAX))
             delay = min(delay * 2, RETRY_MAX)
 
