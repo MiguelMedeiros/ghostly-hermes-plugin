@@ -716,6 +716,38 @@ def test_a_long_reply_whose_later_part_fails_is_never_sent_again_from_the_top(en
     assert raw["delivered_prefix"] == text[:3009] and raw["last_message_id"] == "m1"
 
 
+def test_a_status_after_a_reply_that_only_partly_went_out_is_a_new_bubble(env, monkeypatch):
+    """A failed reply can still put something in the owner's DM below the status bubble: the secret guard's warning
+    line, part 1 of a long reply whose part 2 failed, or a file's caption when the file then fails. The next status is
+    then a new message, as after a whole reply, not an edit of the bubble above what went out."""
+    mod, tmp, _ = env
+    adapter, _ = make_adapter(mod)
+    real_cli = mod._cli
+
+    async def cli(args, stdin=None, timeout=None):
+        if stdin is not None and "PARTTWO" in stdin:
+            return 1, {"error": {"code": "daemon", "message": "not running"}}, ""
+        return await (real_cli(args, stdin=stdin, timeout=timeout) if timeout else real_cli(args, stdin=stdin))
+
+    async def no_file(chat, path, voice=False):
+        return {"error": "ghostly file send failed (1): daemon: not running"}
+
+    monkeypatch.setattr(mod, "_cli", cli)
+    monkeypatch.setattr(mod, "_send_file", no_file)
+    failed_replies = [
+        lambda: adapter.send("OWNERDM", "here SECRETSEED"),
+        lambda: adapter.send("OWNERDM", "HEADLINE " + "a" * 3000 + "\n\nPARTTWO " + "b" * 1000),
+        lambda: adapter.send_document("OWNERDM", str(tmp / "chats.json"), caption="The report:"),
+    ]
+    for n, failed_reply in enumerate(failed_replies):
+        assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", f"⚠️ Context is {80 + n}% full")).success
+        assert not run(failed_reply()).success
+    assert run(adapter.send_or_update_status("OWNERDM", "lifecycle", "⚠️ Context is 90% full")).success
+    assert [c for c in calls(tmp) if c[:1] == ["edit"]] == []
+    statuses = [c[-1] for c in calls(tmp) if c[:2] == ["send", "OWNERDM"] and "Context is" in c[-1]]
+    assert len(statuses) == 4
+
+
 def test_files_go_out_natively_in_dms_only(env):
     mod, tmp, _ = env
     adapter, _ = make_adapter(mod)
