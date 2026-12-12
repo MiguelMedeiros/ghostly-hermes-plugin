@@ -1459,6 +1459,8 @@ class GhostlyAdapter(BasePlatformAdapter):
             return await self.send_or_update_status(chat_id, "lifecycle", content, metadata=metadata)
         result = await _deliver(chat_id, content)
         if result.get("error"):
+            if result.get("partial_overflow") or result.get("secret_guard"):
+                self._forget_status(chat_id)   # part of the reply, or the guard's warning line, is in the chat now
             # What went out before the failure, and a secret guard refusal, for _send_with_retry (see _send_text).
             return SendResult(success=False, error=str(result["error"]), raw_response=result)
         self._forget_status(chat_id)
@@ -1530,7 +1532,10 @@ class GhostlyAdapter(BasePlatformAdapter):
         if caption and caption.strip():
             text = await _send_text(chat_id, caption)
             if text.get("error"):
+                if text.get("partial_overflow") or text.get("secret_guard"):
+                    self._forget_status(chat_id)
                 return SendResult(success=False, error=str(text["error"]))
+            self._forget_status(chat_id)   # the caption is below the status bubble even if the file then fails
         result = await _send_file(chat_id, path, voice=voice)
         if not result.get("error"):
             self._forget_status(chat_id)
