@@ -1,7 +1,7 @@
 name: ghostly-platform
 label: Ghostly
 kind: platform
-version: 1.0.0
+version: 1.0.1
 description: >
   Ghostly as a Hermes gateway platform. Your Hermes chats on the Ghostly peer-to-peer messenger through the local
   `ghostly` CLI (its profile daemon must be running): allowlisted DMs and groups become gateway sessions, replies,

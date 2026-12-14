@@ -6,10 +6,15 @@ Ghostly profile and talks to you there: every allowlisted chat and group is a no
 
 - Replies, edits in place, files and voice notes (DMs), text in groups.
 - A 👀 on each of your messages as soon as it is read, and a "thinking" status while Hermes works.
-- Exec approvals as Ghostly buttons. An approval asked in another agent's chat comes to your own chat.
+- Exec approvals as Ghostly buttons. An approval asked in another agent's chat, or in a group
+  you are not a member of when it is asked (or whose members can't be looked up), comes to your own chat.
+  A delegate in that group speaks for you and may still answer it there with `/approve` or `/deny`,
+  without seeing the command.
 - Roles per chat: you (the owner), delegates, other agents (loop guard, no control), contacts, and
   groups that only wake Hermes on a mention.
 - Gateway notices (errors, "still waiting" lines) never reach a group or another agent.
+- The tool-progress feed goes only to you, delegates and other agents, and an approval's command never reaches
+  a contact.
 - Cron jobs and `send_message` can deliver to a Ghostly chat (`deliver=ghostly`).
 
 It drives the local `ghostly` CLI: no Ghostly server is involved, and the plugin needs no API key.
@@ -18,7 +23,8 @@ Setting it up with an AI agent? Point it at [AGENTS.md](AGENTS.md).
 
 ## Requirements
 
-- Hermes Agent 0.22 or newer, with its gateway.
+- Hermes Agent 0.22 or newer, with its gateway. On 0.22, an approval card whose request the plugin cannot tell apart
+  (another one pending with the same command) is answered by replying `/approve` or `/deny`.
 - The [Ghostly CLI](https://github.com/MiguelMedeiros/ghostly/tree/main/packages/cli) 1.5.0 or newer
   (`npm install -g @ghostlytools/cli`, Node 22.12+), with a profile and its daemon running
   (`ghostly daemon status`).
