@@ -23,7 +23,8 @@ Setting it up with an AI agent? Point it at [AGENTS.md](AGENTS.md).
 
 ## Requirements
 
-- Hermes Agent 0.22 or newer, with its gateway.
+- Hermes Agent 0.22 or newer, with its gateway. On 0.22, an approval card whose request the plugin cannot tell apart
+  (another one pending with the same command) is answered by replying `/approve` or `/deny`.
 - The [Ghostly CLI](https://github.com/MiguelMedeiros/ghostly/tree/main/packages/cli) 1.5.0 or newer
   (`npm install -g @ghostlytools/cli`, Node 22.12+), with a profile and its daemon running
   (`ghostly daemon status`).

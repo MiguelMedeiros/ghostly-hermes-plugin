@@ -42,6 +42,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import threading
 import time
 import unicodedata
@@ -791,6 +792,34 @@ def _log_gap(event: Dict[str, Any], profile: Optional[str] = None) -> None:
                        "never reached the gateway", where)
 
 
+def _resolve_card(session_key: str, choice: str, request_id: Optional[str]) -> int:
+    """A tap on a card answers that card's own request only: none when it already settled, never the next one queued in
+    the session. A card with no request id (Hermes 0.22, its command not found pending once) resolves nothing."""
+    if not request_id:
+        return 0
+    import tools.approval
+    card = getattr(tools.approval, "resolve_gateway_approval_card", None)
+    if card is not None:
+        return card(session_key, choice, request_id)
+    return tools.approval.resolve_gateway_approval(session_key, choice, request_id=request_id)
+
+
+def _request_for_command(session_key: str, command: str) -> Optional[str]:
+    """For a Hermes that names no request on the card (0.22): the id of the request pending in ``session_key`` with
+    the card's command, when exactly one has it (Hermes merges identical ones). None when none or several do."""
+    try:
+        import tools.approval
+        pending = tools.approval.list_gateway_approvals(session_key)
+    except Exception:
+        return None
+    # The card shows the command redacted: compare that too, with the gateway's own redaction (already loaded in a
+    # gateway; never imported from here).
+    shown = getattr(sys.modules.get("gateway.run"), "_redact_approval_command", None)
+    ids = [p.get("request_id") for p in pending
+           if command and command in (p.get("command"), shown(str(p.get("command") or "")) if shown else None)]
+    return ids[0] if len(ids) == 1 and ids[0] else None
+
+
 class GhostlyAdapter(BasePlatformAdapter):
     """Ghostly chats as gateway sessions; outbound always, inbound when ``extra.inbound`` is on."""
 
@@ -832,10 +861,13 @@ class GhostlyAdapter(BasePlatformAdapter):
         self._seen_tasks: set = set()       # the workers that run the 👀 reacts (at most SEEN_REACTS_AT_ONCE)
         self._seen_pending: collections.deque = collections.deque()   # CLI args of the reacts waiting, oldest first
         self._seen_skipped = 0
-        # (chat id, question message id) -> session key of an exec approval waiting on its buttons.
-        self._approvals: Dict[tuple, str] = {}
+        # (chat id, question message id) -> (session key, request id) of an exec approval waiting on its buttons.
+        self._approvals: Dict[tuple, Tuple[str, Optional[str]]] = {}
+        # Cards with no request id already told to answer by typing (a tap arrives as a press and as its reply).
+        self._typed_only_told: set = set()
         # Approvals asked in a colleague's DM (or an ownerless group) and shown in the owner's instead (oldest first):
-        # {"owner": chat, "message": card id, "session": key, "origin": asking chat, "command": short text}.
+        # {"owner": chat, "message": card id, "session": key, "request": request id or None, "card_command": the card's
+        #  command, "origin": colleague chat, "command": short text}.
         self._routed: List[Dict[str, str]] = []
         # (chat id, status kind) -> the message a lifecycle status went out as, so the next one edits it (until a reply
         # or a file goes out below it).
@@ -1396,11 +1428,17 @@ class GhostlyAdapter(BasePlatformAdapter):
         if not allowed:
             logger.warning("[ghostly] approval press in %s by %s refused: not the owner", chat_id[:12], member[:12] or "chat")
             return
-        session_key = self._approvals.pop(key)
+        session_key, request_id = self._approvals[key]
+        if not request_id:
+            # Which request the card is for is unknown (Hermes 0.22, its command not pending once): never the oldest.
+            if key not in self._typed_only_told:
+                self._typed_only_told.add(key)
+                await _send_text(chat_id, "🔐 This card can't be answered by a tap: reply /approve or /deny.")
+            return
+        del self._approvals[key]
         routed = self._pop_routed(chat_id, message_id)
         try:
-            from tools.approval import resolve_gateway_approval
-            count = resolve_gateway_approval(session_key, button)
+            count = _resolve_card(session_key, button, request_id)
         except Exception:
             logger.exception("[ghostly] could not resolve the approval from a button")
             count = 0
@@ -1478,7 +1516,8 @@ class GhostlyAdapter(BasePlatformAdapter):
 
     async def _answer_routed_command(self, chat_id: str, text: str) -> bool:
         """``/approve [session|always|all]`` or ``/deny [all] [reason]`` typed in the owner's DM answers the oldest
-        approval routed there (all with ``all``). False when nothing routed is pending: the gateway handles it."""
+        approval routed there (all with ``all``), or says it expired. False when nothing routed is pending: the gateway
+        handles it."""
         words = text.strip().split()
         if not words or words[0].lower() not in ("/approve", "/deny"):
             return False
@@ -1499,9 +1538,14 @@ class GhostlyAdapter(BasePlatformAdapter):
         for routed in (mine if resolve_all else mine[:1]):
             self._routed.remove(routed)
             self._approvals.pop((routed["owner"], routed["message"]), None)
+            self._typed_only_told.discard((routed["owner"], routed["message"]))
+            # Its own request only, never the session's oldest: a card sent before its request was known looks it up
+            # by its command now, and answers nothing when it is no longer pending.
+            request_id = routed.get("request") or _request_for_command(routed["session"], routed.get("card_command", ""))
+            extra = {"reason": reason} if reason else {}
             try:
-                count = resolve_gateway_approval(routed["session"], choice, reason=reason) if reason else \
-                    resolve_gateway_approval(routed["session"], choice)
+                count = resolve_gateway_approval(routed["session"], choice, request_id=request_id, **extra) \
+                    if request_id else 0
             except Exception:
                 logger.exception("[ghostly] could not resolve a routed approval")
                 count = 0
@@ -1510,8 +1554,11 @@ class GhostlyAdapter(BasePlatformAdapter):
                 answered += 1
                 await self._tell_origin(routed, choice)
         if not answered:
-            # Every routed one had expired: the typed command is for the owner's own session, if anything.
-            return False
+            # Every routed one had expired. The owner meant those cards: the command answers nothing else (not the
+            # owner's own session either); the next one, with nothing routed left, is the gateway's again.
+            await _send_text(chat_id, "⏱️ That request had already expired: the command did not run.")
+            self._forget_status(chat_id)
+            return True
         logger.info("[ghostly] %s answered %d routed approval(s)", words[0].lower(), answered)
         await _send_text(chat_id, "✅ Done." if choice != "deny" else "🚫 Denied.")
         self._forget_status(chat_id)
@@ -1584,8 +1631,10 @@ class GhostlyAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=error)
         self._forget_status(card_chat)
         message_id = str(payload.get("messageId") or payload.get("id") or "")
+        # Hermes 0.23+ names the card's request; on 0.22 it is the pending one with this command.
+        request_id = getattr(prompt, "request_id", None) or _request_for_command(prompt.session_key, str(prompt.command or ""))
         if message_id:
-            self._approvals[(card_chat, message_id)] = prompt.session_key
+            self._approvals[(card_chat, message_id)] = (prompt.session_key, request_id)
         if not owner:
             return SendResult(success=True, message_id=message_id or None)
         command = ""
@@ -1594,7 +1643,8 @@ class GhostlyAdapter(BasePlatformAdapter):
             command = command if len(command) <= 160 else command[:157] + "…"
         if message_id:
             self._routed.append({"owner": owner, "message": message_id, "session": prompt.session_key,
-                                 "origin": origin, "command": command})
+                                 "request": request_id, "card_command": str(prompt.command or ""), "origin": origin,
+                                 "command": command})
         if command:
             await _send_text(origin, f"⏳ Approval request sent to {self.owner_name}, in their own chat: {command}")
         else:
