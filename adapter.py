@@ -788,16 +788,17 @@ async def _standalone_send(
 
 
 def _log_gap(event: Dict[str, Any], profile: Optional[str] = None) -> None:
-    """``events.gap``: the daemon's journal no longer holds ``from``..``to`` (a crash, a trim), so ``--since`` could
-    not replay them. One warning with the range and the count, never message text; the cursor moves past it."""
+    """``events.gap``: the daemon's journal skips ``from``..``to``, so ``--since`` could not replay them. After a crash
+    those are the seqs the dead run had reserved ahead, most never given to an event, so the warning has the range but
+    no count (and never message text); the cursor moves past it."""
     first, last = event.get("from"), event.get("to")
     where = f" ({profile})" if profile else ""
     if isinstance(first, int) and isinstance(last, int) and last >= first:
-        logger.warning("[ghostly] events %d-%d (%d) were lost by the daemon%s (events.gap): messages in that range "
-                       "never reached the gateway", first, last, last - first + 1, where)
+        logger.warning("[ghostly] the daemon's journal%s skips events %d-%d (events.gap: reserved by a crashed run, or "
+                       "dropped by a trim): any message among them never reached the gateway", where, first, last)
     else:
-        logger.warning("[ghostly] events were lost by the daemon%s (events.gap, range unknown): messages in it "
-                       "never reached the gateway", where)
+        logger.warning("[ghostly] the daemon's journal%s skips events (events.gap, range unknown: reserved by a crashed "
+                       "run, or dropped by a trim): any message among them never reached the gateway", where)
 
 
 def _resolve_card(session_key: str, choice: str, request_id: Optional[str]) -> int:

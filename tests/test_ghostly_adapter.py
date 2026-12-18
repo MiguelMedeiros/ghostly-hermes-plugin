@@ -1671,8 +1671,9 @@ def test_a_chat_whose_entry_names_the_default_profile_is_the_default_profiles(en
 
 
 def test_an_events_gap_is_one_warning_with_the_range_and_the_cursor_moves_past_it(env, caplog):
-    """The daemon's journal lost 11-60 (a crash, a trim): ``listen --since 10`` says so with an ``events.gap`` whose seq
-    is the cursor itself. One warning names the range and the count (no message text), the next event is a turn."""
+    """The daemon's journal skips 11-60 (seqs a crashed run reserved, or a trim): ``listen --since 10`` says so with an
+    ``events.gap`` whose seq is the cursor itself. One warning names the range but no count, since most of a crashed
+    run's reserved seqs were never given to an event (and no message text); the next event is a turn."""
     mod, tmp, _ = env
     gap = {"seq": 10, "id": "events.gap:10:61", "type": "events.gap", "at": 1790000000000, "from": 11, "to": 60}
     owner = dm("OWNERDM", "still there?") | {"seq": 61}
@@ -1685,7 +1686,8 @@ def test_an_events_gap_is_one_warning_with_the_range_and_the_cursor_moves_past_i
     assert listen[listen.index("--since") + 1] == "10"
     gaps = [r for r in caplog.records if "events.gap" in r.getMessage()]
     assert len(gaps) == 1 and gaps[0].levelno == logging.WARNING
-    assert "events 11-60 (50) were lost" in gaps[0].getMessage()
+    assert "skips events 11-60" in gaps[0].getMessage()
+    assert "(50)" not in gaps[0].getMessage() and "were lost" not in gaps[0].getMessage()
     assert not any("still there?" in r.getMessage() for r in caplog.records)
     assert [e.text for e in captured] == ["still there?"] and adapter._read_cursor() == 61
 
